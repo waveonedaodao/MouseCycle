@@ -349,6 +349,11 @@ static void stop_log_thread() {
     }
 }
 
+// 空闲时回收工作集：不改变私有提交内存，只把驻留页换出，降低任务管理器可见占用。
+static void trim_working_set() {
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 static void log_msg(const std::wstring& msg) {
     if (!g_log_enabled || !g_log_cs_inited || !g_log_event) return;
     SYSTEMTIME st{};
@@ -1916,16 +1921,19 @@ static void show_settings_dialog(HINSTANCE hmod) {
 
     MSG msg;
     while (IsWindow(hwnd)) {
-        if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        } else {
-            Sleep(10);
+        BOOL r = GetMessageW(&msg, NULL, 0, 0);
+        if (r <= 0) {
+            // 外部 WM_QUIT：重新投递，让外层主循环也能退出
+            if (r == 0) PostQuitMessage(0);
+            break;
         }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
     log_msg(L"settings window closed");
     g_settings_hwnd = nullptr;
     clear_gesture_state();
+    trim_working_set();
 }
 
 // ---------- 托盘 ----------
@@ -2169,7 +2177,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     g_config_path = g_app_dir + L"\\config.json";
     g_log_path = g_app_dir + L"\\mouse_cycle.log";
 
-    start_log_thread();
     consume_restart_flags();
     set_dpi_awareness();
 
@@ -2181,6 +2188,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     }
 
     load_config();
+    if (g_log_enabled) start_log_thread();
     g_running = true;
     log_msg(L"starting v" + std::wstring(APP_VERSION) +
             L" (admin=" + (is_admin() ? L"True" : L"False") +
@@ -2217,16 +2225,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     say(L"已启动：Ctrl+右键松开 = 光标跳下一屏；Ctrl+左键+右键 = 活动窗口移到下一屏。");
     say(L"托盘图标右键菜单：开机自启动 / 设置 / 退出；双击图标打开设置。");
     if (g_log_enabled) say(L"日志文件: " + g_log_path);
+    trim_working_set();
 
+    // 阻塞式消息循环：平时 0 唤醒，不再每 10ms 轮询；低级鼠标钩子回调仍由本线程消息泵驱动。
     MSG msg;
     while (g_running) {
-        if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) break;
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        } else {
-            Sleep(10);
-        }
+        BOOL r = GetMessageW(&msg, NULL, 0, 0);
+        if (r <= 0) break;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
     destroy_tray_icon();

@@ -399,6 +399,14 @@ user32.PeekMessageW.argtypes = [
 ]
 user32.PeekMessageW.restype = wintypes.BOOL
 
+user32.GetMessageW.argtypes = [
+    ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT
+]
+user32.GetMessageW.restype = ctypes.c_int
+
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
+user32.PostQuitMessage.restype = None
+
 user32.TranslateMessage.argtypes = [ctypes.c_void_p]
 user32.TranslateMessage.restype = wintypes.BOOL
 
@@ -635,6 +643,10 @@ class PROCESS_INFORMATION(ctypes.Structure):
 
 kernel32.GetCurrentProcess.argtypes = []
 kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.SetProcessWorkingSetSize.argtypes = [
+    wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t
+]
+kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
 kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
 kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
 kernel32.Process32FirstW.argtypes = [
@@ -733,11 +745,23 @@ def _stop_log_thread():
         pass
 
 
+def _trim_working_set():
+    """空闲时回收工作集：不改变私有提交内存，只把驻留页换出，降低任务管理器可见占用。"""
+    try:
+        kernel32.SetProcessWorkingSetSize(
+            kernel32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1)
+        )
+    except Exception:
+        pass
+
+
 def _log(msg):
     """异步入队，绝不在鼠标钩子里同步写盘。"""
     if not _LOG_ENABLED:
         return
     try:
+        if _log_thread is None:
+            _start_log_thread()
         _log_queue.put_nowait(time.strftime("%Y-%m-%d %H:%M:%S") + " " + msg + "\n")
     except Exception:
         pass
@@ -1895,16 +1919,18 @@ def _show_settings_dialog(hmod):
 
         msg = ctypes.create_string_buffer(128)
         while user32.IsWindow(hwnd):
-            if user32.PeekMessageW(msg, None, 0, 0, PM_REMOVE):
-                user32.TranslateMessage(msg)
-                user32.DispatchMessageW(msg)
-            else:
-                time.sleep(0.01)
+            if user32.GetMessageW(msg, None, 0, 0) <= 0:
+                # 外部 WM_QUIT：重新投递，让外层主循环也能退出
+                user32.PostQuitMessage(0)
+                break
+            user32.TranslateMessage(msg)
+            user32.DispatchMessageW(msg)
         _log("settings window closed")
     finally:
         # 钩子全程未卸载，只需清掉窗口引用与可能残留的手势状态
         _settings_hwnd = None
         _clear_gesture_state()
+        _trim_working_set()
 
 
 # ---------- 托盘图标与菜单 ----------
@@ -2186,7 +2212,6 @@ def _low_level_mouse_proc(nCode, wParam, lParam):
 def main():
     global _hook_handle, _hook_proc, _running
 
-    _start_log_thread()
     _consume_restart_flags()
 
     _set_dpi_awareness()
@@ -2234,15 +2259,16 @@ def main():
     _say("托盘图标右键菜单：开机自启动 / 设置 / 退出；双击图标打开设置。")
     if _LOG_ENABLED:
         _say("日志文件: %s" % _LOG_PATH)
+    _trim_working_set()
 
     try:
         msg = ctypes.create_string_buffer(128)
+        # 阻塞式消息循环：平时 0 唤醒，不再每 10ms 轮询；低级鼠标钩子回调仍由本线程消息泵驱动。
         while _running:
-            if user32.PeekMessageW(msg, None, 0, 0, PM_REMOVE):
-                user32.TranslateMessage(msg)
-                user32.DispatchMessageW(msg)
-            else:
-                time.sleep(0.01)
+            if user32.GetMessageW(msg, None, 0, 0) <= 0:
+                break
+            user32.TranslateMessage(msg)
+            user32.DispatchMessageW(msg)
     except KeyboardInterrupt:
         _running = False
     finally:

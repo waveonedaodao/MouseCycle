@@ -16,14 +16,20 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 $exe = Join-Path $work "MouseCycle.exe"
 
 $ccArgs = @(
-    'c++', '-target', 'x86_64-windows-gnu', '-std=c++17', '-O2', '-municode', '-static',
+    'c++', '-target', 'x86_64-windows-gnu', '-std=c++17', '-Os', '-municode', '-static',
+    '-ffunction-sections', '-fdata-sections', '-fno-ident',
     '-DUNICODE', '-D_UNICODE', '-w', '-Wl,--subsystem,windows',
+    '-Wl,--gc-sections', '-Wl,--strip-all',
     '-o', $exe, $src,
     '-luser32', '-lshell32', '-ladvapi32', '-lgdi32', '-lcomdlg32', '-lkernel32'
 )
 $zigLog = Join-Path $work "zig_build.log"
+# zig 自带运行库在首次编译时可能往 stderr 打无害警告；避免 PS 5.1 把 stderr 当成终止错误。
+$ErrorActionPreference = "Continue"
 & $ZigExe @ccArgs 2> $zigLog
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) {
+$zigExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($zigExit -ne 0 -or -not (Test-Path $exe)) {
     if (Test-Path $zigLog) { Get-Content $zigLog -Tail 60 }
     throw "C++ build failed"
 }
