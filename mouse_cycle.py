@@ -16,6 +16,8 @@ mouse_cycle.py
   “以管理员身份运行”的窗口时，在设置窗口点“以管理员运行（免重复 UAC）”。
   该按钮在已开启自启动时，会把自启动迁移为任务计划程序的最高权限任务，
   以后开机静默管理员、不再弹 UAC；点“恢复普通权限”则删任务、退回 Run 键。
+  重启自身时按 PyInstaller 要求重置 onefile 运行环境，避免旧 _MEI 临时目录
+  被新实例占用；降权通过复制 explorer.exe 的标准用户令牌实现，真正回到普通权限。
 
 - 任务栏通知区（托盘）图标，右键菜单：开机自启动 / 设置… / 退出。
 - 设置窗口：
@@ -62,6 +64,7 @@ HCURSOR = getattr(wintypes, "HCURSOR", ctypes.c_void_p)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 comdlg32 = ctypes.WinDLL("comdlg32", use_last_error=True)
 
@@ -179,13 +182,28 @@ OFN_HIDEREADONLY = 0x00000004
 OFN_NOCHANGEDIR = 0x00000008
 OFN_ENABLESIZING = 0x00800000
 
+APP_VERSION = "3.5.1"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "MouseCycle"
 TASK_NAME = "MouseCycle"                       # 任务计划程序里的任务名
 MUTEX_NAME = r"Local\MouseCycle_SingleInstance"
-# 提权/降权重启时传递意图的环境变量
+
+# 提权/降权重启意图：命令行参数为主，环境变量仅为兼容旧启动路径保留
+ARG_TAKEOVER = "--mousecycle-takeover"
+ARG_SETUP_TASK = "--mousecycle-setup-task"
 ENV_TAKEOVER = "MOUSECYCLE_TAKEOVER"
-ENV_SETUP_TASK = "MOUSECYCLE_SETUP_TASK"       # 提权后把自启动迁到计划任务
+ENV_SETUP_TASK = "MOUSECYCLE_SETUP_TASK"
+
+# PyInstaller onefile 重启自身时必须重置运行环境，否则新进程会复用旧 _MEI 目录
+PYI_RESET_ENV = "PYINSTALLER_RESET_ENVIRONMENT"
+PYI_PRIVATE_ENV = (
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "_MEIPASS",
+    "_MEIPASS2",
+)
 _TRAY_CLASS_NAME = "MouseCycleTrayWindow"
 _SETTINGS_CLASS_NAME = "MouseCycleSettingsWindow"
 
@@ -221,6 +239,10 @@ _settings_whitelist = []
 _settings_capture_exe = ""    # 打开设置前抓取的前台程序完整路径
 _settings_hicon = None        # 设置窗口标题栏鼠标图标
 _settings_icon_owned = False
+
+# 重启后的新实例意图（由命令行参数或兼容环境变量解析）
+_pending_takeover = False
+_pending_setup_task = False
 
 # 模态 UI（文件浏览对话框）显示期间，钩子完全放行，避免误触手势
 _UI_MODAL = False
@@ -544,6 +566,108 @@ kernel32.CreateMutexW.restype = wintypes.HANDLE
 
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+# 用于从 explorer.exe 复制标准用户令牌，真正降权启动新实例
+class LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class LUID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+
+class TOKEN_PRIVILEGES(ctypes.Structure):
+    _fields_ = [
+        ("PrivilegeCount", wintypes.DWORD),
+        ("Privileges", LUID_AND_ATTRIBUTES * 1),
+    ]
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ULONG_PTR),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPCWSTR),
+        ("lpDesktop", wintypes.LPCWSTR),
+        ("lpTitle", wintypes.LPCWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", ctypes.c_ushort),
+        ("cbReserved2", ctypes.c_ushort),
+        ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.Process32FirstW.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)
+]
+kernel32.Process32FirstW.restype = wintypes.BOOL
+kernel32.Process32NextW.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)
+]
+kernel32.Process32NextW.restype = wintypes.BOOL
+
+advapi32.OpenProcessToken.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.DuplicateTokenEx.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int, ctypes.POINTER(wintypes.HANDLE),
+]
+advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+advapi32.LookupPrivilegeValueW.argtypes = [
+    wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(LUID)
+]
+advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+advapi32.AdjustTokenPrivileges.argtypes = [
+    wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(TOKEN_PRIVILEGES),
+    wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+]
+advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+advapi32.CreateProcessWithTokenW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR,
+    wintypes.DWORD, wintypes.LPWSTR, wintypes.LPCWSTR,
+    ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+]
+advapi32.CreateProcessWithTokenW.restype = wintypes.BOOL
 
 # DPI 感知：老系统可能没有 SetProcessDpiAwarenessContext，取不到就跳过
 try:
@@ -956,7 +1080,21 @@ def _move_active_window_to_next_monitor():
     )
 
 
-# ---------- 管理员权限 ----------
+# ---------- 管理员权限 / 独立重启 ----------
+TH32CS_SNAPPROCESS = 0x00000002
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+TOKEN_QUERY = 0x0008
+TOKEN_DUPLICATE = 0x0002
+TOKEN_ADJUST_PRIVILEGES = 0x0001
+TOKEN_ASSIGN_PRIMARY = 0x0001
+TOKEN_ADJUST_DEFAULT = 0x0080
+TOKEN_ADJUST_SESSIONID = 0x0100
+TOKEN_ALL_ACCESS = 0xF01FF
+SECURITY_IMPERSONATION = 2
+TOKEN_PRIMARY = 1
+SE_PRIVILEGE_ENABLED = 0x00000002
+
+
 def _is_admin():
     try:
         return bool(shell32.IsUserAnAdmin())
@@ -964,26 +1102,184 @@ def _is_admin():
         return False
 
 
-def _elevation_target():
-    """返回提权重启自身所需的 (exe, args, cwd)。"""
+def _restart_flags(takeover=True, setup_task=False):
+    """生成传给新实例的命令行参数（UAC/计划任务不保证继承环境变量）。"""
+    flags = []
+    if takeover:
+        flags.append(ARG_TAKEOVER)
+    if setup_task:
+        flags.append(ARG_SETUP_TASK)
+    return " ".join(flags)
+
+
+def _consume_restart_flags():
+    """在 main 启动时解析一次：命令行优先，旧环境变量仅作兼容。"""
+    global _pending_takeover, _pending_setup_task
+    argv = set(sys.argv[1:])
+    env_takeover = os.environ.get(ENV_TAKEOVER) == "1"
+    env_setup_task = os.environ.get(ENV_SETUP_TASK) == "1"
+    _pending_takeover = (ARG_TAKEOVER in argv) or env_takeover
+    _pending_setup_task = (ARG_SETUP_TASK in argv) or env_setup_task
+    os.environ.pop(ENV_TAKEOVER, None)
+    os.environ.pop(ENV_SETUP_TASK, None)
+
+
+def _snapshot_restart_env():
+    keys = tuple(PYI_PRIVATE_ENV) + (
+        PYI_RESET_ENV, ENV_TAKEOVER, ENV_SETUP_TASK
+    )
+    return {key: os.environ[key] for key in keys if key in os.environ}
+
+
+def _restore_restart_env(snapshot):
+    for key in tuple(PYI_PRIVATE_ENV) + (
+            PYI_RESET_ENV, ENV_TAKEOVER, ENV_SETUP_TASK):
+        os.environ.pop(key, None)
+    os.environ.update(snapshot)
+
+
+def _prepare_direct_restart_env():
+    """直接 ShellExecute 同一 exe 时，强制新进程作为独立顶层实例启动。"""
+    for key in PYI_PRIVATE_ENV:
+        os.environ.pop(key, None)
+    os.environ[PYI_RESET_ENV] = "1"
+
+
+def _elevation_target(takeover=False, setup_task=False):
+    """返回重启自身所需的 (exe, args, cwd)。"""
+    base_args = ""
     if getattr(sys, "frozen", False):
         exe = os.path.abspath(sys.executable)
-        return exe, "", os.path.dirname(exe)
-    script = os.path.join(_APP_DIR, "mouse_cycle.pyw")
-    if not os.path.exists(script):
-        script = os.path.abspath(__file__)
-    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    if not os.path.exists(pyw):
-        pyw = shutil.which("pythonw") or sys.executable
-    return pyw, '"%s"' % script, _APP_DIR
+        cwd = os.path.dirname(exe)
+    else:
+        script = os.path.join(_APP_DIR, "mouse_cycle.pyw")
+        if not os.path.exists(script):
+            script = os.path.abspath(__file__)
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.exists(pyw):
+            pyw = shutil.which("pythonw") or sys.executable
+        exe = pyw
+        base_args = '"%s"' % script
+        cwd = _APP_DIR
+    args = (base_args + " " + _restart_flags(takeover, setup_task)).strip()
+    return exe, args, cwd
+
+
+def _find_explorer_pid():
+    """找一个 explorer.exe：它以标准用户令牌运行，用它派生真正降权的进程。"""
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        while True:
+            if entry.szExeFile.lower() == "explorer.exe":
+                return entry.th32ProcessID
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    raise RuntimeError("explorer.exe not found")
+
+
+def _enable_impersonate_privilege():
+    """管理员进程默认可能禁用 SeImpersonatePrivilege，显式启用以便复制令牌。"""
+    handle = kernel32.GetCurrentProcess()
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+            handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        luid = LUID()
+        if not advapi32.LookupPrivilegeValueW(
+                None, "SeImpersonatePrivilege", ctypes.byref(luid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        privileges = TOKEN_PRIVILEGES()
+        privileges.PrivilegeCount = 1
+        privileges.Privileges[0].Luid = luid
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+        if not advapi32.AdjustTokenPrivileges(
+                token, False, ctypes.byref(privileges),
+                ctypes.sizeof(privileges), None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _child_env_block():
+    """清理 PyInstaller 私有变量并重置环境，给新实例全新的 _MEI 目录。"""
+    env = {k: v for k, v in os.environ.items() if k not in PYI_PRIVATE_ENV}
+    for key in (ENV_TAKEOVER, ENV_SETUP_TASK):
+        env.pop(key, None)
+    env[PYI_RESET_ENV] = "1"
+    parts = [
+        "%s=%s" % (k, v) for k, v in env.items()
+        if "\x00" not in k and "\x00" not in v
+    ]
+    return "\x00".join(parts) + "\x00\x00"
+
+
+def _spawn_elevated_self(hwnd, exe, args, cwd):
+    """普通 → 管理员：ShellExecute(runas) + 独立实例环境。"""
+    snapshot = _snapshot_restart_env()
+    try:
+        _prepare_direct_restart_env()
+        return shell32.ShellExecuteW(hwnd, "runas", exe, args, cwd, 1)
+    finally:
+        _restore_restart_env(snapshot)
+
+
+def _spawn_normal_self(exe, args, cwd):
+    """管理员 → 普通：复制 explorer.exe 的标准用户令牌启动新实例。"""
+    explorer_pid = _find_explorer_pid()
+    _enable_impersonate_privilege()
+    process = kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION, False, explorer_pid
+    )
+    if not process:
+        raise ctypes.WinError(ctypes.get_last_error())
+    source_token = wintypes.HANDLE()
+    dup_token = wintypes.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(
+                process, TOKEN_DUPLICATE | TOKEN_QUERY,
+                ctypes.byref(source_token)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not advapi32.DuplicateTokenEx(
+                source_token, TOKEN_ALL_ACCESS, None,
+                SECURITY_IMPERSONATION, TOKEN_PRIMARY,
+                ctypes.byref(dup_token)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        startup = STARTUPINFOW()
+        startup.cb = ctypes.sizeof(startup)
+        info = PROCESS_INFORMATION()
+        cmdline = ('"%s" %s' % (exe, args)).strip() if args else '"%s"' % exe
+        env_block = _child_env_block()
+        ok = advapi32.CreateProcessWithTokenW(
+            dup_token, 0, exe, cmdline, 0,
+            env_block, cwd,
+            ctypes.byref(startup), ctypes.byref(info),
+        )
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        pid = info.dwProcessId
+        if info.hThread:
+            kernel32.CloseHandle(info.hThread)
+        if info.hProcess:
+            kernel32.CloseHandle(info.hProcess)
+        return pid
+    finally:
+        for handle in (dup_token, source_token):
+            if handle:
+                kernel32.CloseHandle(handle)
+        kernel32.CloseHandle(process)
 
 
 def _restart_as_admin(hwnd):
-    """普通 → 管理员：请求一次 UAC，同意后退出旧实例、管理员新实例接管。
-
-    决策①：提权前若自启动走 Run 键，则让新实例把自启动迁移到"最高权限计划任务"，
-    以后登录静默管理员、不再弹 UAC；若原本没开自启动，则不建任务。
-    """
+    """普通 → 管理员：请求一次 UAC，同意后退出旧实例、管理员新实例接管。"""
     global _running
     if _is_admin():
         user32.MessageBoxW(
@@ -993,15 +1289,8 @@ def _restart_as_admin(hwnd):
         return
     try:
         migrate = _is_run_autostart_enabled()
-        exe, args, cwd = _elevation_target()
-        os.environ[ENV_TAKEOVER] = "1"
-        if migrate:
-            os.environ[ENV_SETUP_TASK] = "1"
-        try:
-            rc = shell32.ShellExecuteW(hwnd, "runas", exe, args, cwd, 1)
-        finally:
-            os.environ.pop(ENV_TAKEOVER, None)
-            os.environ.pop(ENV_SETUP_TASK, None)
+        exe, args, cwd = _elevation_target(True, migrate)
+        rc = _spawn_elevated_self(hwnd, exe, args, cwd)
         _log("restart as admin: rc=%s migrate_task=%s" % (rc, migrate))
         if rc is not None and int(rc) > 32:
             _running = False
@@ -1019,10 +1308,7 @@ def _restart_as_admin(hwnd):
 
 
 def _drop_to_normal(hwnd):
-    """管理员 → 普通：删除最高权限任务、恢复 Run 键自启动，普通权限新实例接管。
-
-    决策②：降权后保留自启动，但退回 Run 键（下次登录普通权限、不弹 UAC）。
-    """
+    """管理员 → 普通：删除最高权限任务、恢复 Run 键，标准权限新实例接管。"""
     global _running
     if not _is_admin():
         user32.MessageBoxW(
@@ -1037,28 +1323,27 @@ def _drop_to_normal(hwnd):
                 "MouseCycle", MB_OK | MB_ICONWARNING,
             )
             return
-        # 决策②：原本任务方式开机自启 → 退回 Run 键保留自启动
         if not _set_run_autostart(True):
             _log("restore Run-key autostart failed after drop")
     try:
-        exe, args, cwd = _elevation_target()
-        os.environ[ENV_TAKEOVER] = "1"
-        try:
-            # open：新实例继承当前令牌降级后的普通权限
-            rc = shell32.ShellExecuteW(hwnd, "open", exe, args, cwd, 1)
-        finally:
-            os.environ.pop(ENV_TAKEOVER, None)
-        _log("drop to normal: rc=%s had_task=%s" % (rc, had_task))
-        if rc is not None and int(rc) > 32:
+        exe, args, cwd = _elevation_target(True, False)
+        pid = _spawn_normal_self(exe, args, cwd)
+        _log("drop to normal: pid=%s had_task=%s" % (pid, had_task))
+        if pid:
             _running = False
             user32.DestroyWindow(hwnd)
         else:
             user32.MessageBoxW(
-                hwnd, "以普通权限重启失败。", "MouseCycle", MB_OK | MB_ICONWARNING
+                hwnd, "以普通权限重启失败，当前仍以管理员权限运行。",
+                "MouseCycle", MB_OK | MB_ICONWARNING,
             )
     except Exception as exc:
         _log("drop to normal failed: %r" % exc)
-        user32.MessageBoxW(hwnd, "降权失败。", "MouseCycle", MB_OK | MB_ICONWARNING)
+        user32.MessageBoxW(
+            hwnd,
+            "降权失败，当前仍以管理员权限运行。请检查 explorer.exe 是否正在运行。",
+            "MouseCycle", MB_OK | MB_ICONWARNING,
+        )
 
 
 # ---------- 单实例与 DPI ----------
@@ -1066,10 +1351,10 @@ def _acquire_single_instance():
     """创建命名 Mutex；已有一个实例在跑则返回 False。失败时放行(fail-open)。
 
     提权/降权重启时旧实例要等新进程起来后才退出，新进程带
-    MOUSECYCLE_TAKEOVER=1，允许短暂重试等待旧实例释放 Mutex。
+    --mousecycle-takeover 参数（兼容旧环境变量），允许短暂重试。
     """
     global _mutex_handle
-    takeover = os.environ.pop("MOUSECYCLE_TAKEOVER", "") == "1"
+    takeover = _pending_takeover or os.environ.pop(ENV_TAKEOVER, "") == "1"
     deadline = time.monotonic() + (5.0 if takeover else 0.0)
     try:
         while True:
@@ -1198,7 +1483,7 @@ def _task_command():
 
 def _resetup_task_if_needed():
     """提权后调用：若需迁移则删 Run 键并建任务；路径已变则重建任务。"""
-    if os.environ.pop(ENV_SETUP_TASK, "") == "1":
+    if _pending_setup_task or os.environ.pop(ENV_SETUP_TASK, "") == "1":
         if _set_run_autostart(False):
             _log("migrated autostart from Run key to scheduled task")
         ok = _create_task()
@@ -1870,6 +2155,7 @@ def main():
     global _hook_handle, _hook_proc, _running
 
     _start_log_thread()
+    _consume_restart_flags()
 
     _set_dpi_awareness()
 
@@ -1884,8 +2170,9 @@ def main():
 
     _load_config()
     _running = True
-    _log("starting (admin=%s cursor_follow=%s order=%r)"
-         % (_is_admin(), _CURSOR_FOLLOW, _ORDER))
+    _log("starting v%s (admin=%s takeover=%s setup_task=%s cursor_follow=%s order=%r)"
+         % (APP_VERSION, _is_admin(), _pending_takeover, _pending_setup_task,
+            _CURSOR_FOLLOW, _ORDER))
 
     # 提权后的新实例：若带迁移标志，把自启动从 Run 键切到免 UAC 计划任务；
     # 另校验已存在的任务路径是否失效（用户搬过 exe）。仅在管理员态处理。
