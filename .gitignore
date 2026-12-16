@@ -16,6 +16,10 @@ dist/config.json
 # 打包产物：定版 exe 已单独保存在 MouseCycle_审计包_v3，不入库
 dist/*.exe
 
+# onedir 目录版产物（同属打包输出，不入库）
+dist_onedir/
+build_onedir/
+
 # dist 中的资源副本（源文件在仓库根目录）
 dist/mouse.ico
 dist/功能说明与安全软件白名单指引.txt
