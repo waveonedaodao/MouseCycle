@@ -13,14 +13,17 @@ mouse_cycle.py
 - 日志由后台线程 + 队列异步落盘，带大小上限与单备份轮转，默认关闭。
 - 单实例 Mutex、DPI 感知、托盘双击打开设置、退出时释放自建图标。
 - 默认以普通用户权限运行，不请求管理员、开机自启动不弹 UAC；仅当需要移动
-  “以管理员身份运行”的窗口时，在设置窗口点“以管理员重启”临时提权（一次 UAC）。
+  “以管理员身份运行”的窗口时，在设置窗口点“以管理员运行（免重复 UAC）”。
+  该按钮在已开启自启动时，会把自启动迁移为任务计划程序的最高权限任务，
+  以后开机静默管理员、不再弹 UAC；点“恢复普通权限”则删任务、退回 Run 键。
 
 - 任务栏通知区（托盘）图标，右键菜单：开机自启动 / 设置… / 退出。
 - 设置窗口：
   * 光标是否随窗口一起移动到新屏幕（cursor_follow_on_move）。
   * 按 Windows 显示设置里的屏幕编号（\\.\\DISPLAYn）列出屏幕，
     用上移/下移调整切换顺序，保存后立即生效。
-- 开机自启动通过 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 实现。
+- 开机自启动双载体：普通权限用 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run；
+  管理员免 UAC 用任务计划程序（登录触发 + HIGHEST），由 _autostart_mode() 判别。
 - 程序白名单：焦点在名单内程序时，跳屏与移窗两个手势都完全放行（不吞鼠标消息、
   不执行动作）；支持按进程名（notepad.exe）或完整路径匹配，按前台窗口句柄缓存
   进程路径，保证钩子回调轻量。
@@ -43,6 +46,7 @@ import os
 import queue
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -85,6 +89,7 @@ SW_MAXIMIZE = 3
 SW_SHOW = 5
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+CREATE_NO_WINDOW = 0x08000000   # schtasks 子进程不弹命令行窗口
 
 MB_OK = 0x00000000
 MB_ICONINFORMATION = 0x00000040
@@ -136,6 +141,7 @@ IDC_WL_REMOVE = 1013
 IDC_WL_BROWSE = 1014
 IDC_ADMIN_STATUS = 1015
 IDC_ELEVATE = 1016
+IDC_AUTOSTART_STATUS = 1018    # 自启动方式文字（只读）
 
 WM_APP = 0x8000
 TRAY_MSG = WM_APP + 1
@@ -175,7 +181,11 @@ OFN_ENABLESIZING = 0x00800000
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "MouseCycle"
+TASK_NAME = "MouseCycle"                       # 任务计划程序里的任务名
 MUTEX_NAME = r"Local\MouseCycle_SingleInstance"
+# 提权/降权重启时传递意图的环境变量
+ENV_TAKEOVER = "MOUSECYCLE_TAKEOVER"
+ENV_SETUP_TASK = "MOUSECYCLE_SETUP_TASK"       # 提权后把自启动迁到计划任务
 _TRAY_CLASS_NAME = "MouseCycleTrayWindow"
 _SETTINGS_CLASS_NAME = "MouseCycleSettingsWindow"
 
@@ -969,7 +979,11 @@ def _elevation_target():
 
 
 def _restart_as_admin(hwnd):
-    """设置窗口“以管理员重启”：已有权限则提示；否则请求 UAC，同意后退出旧实例。"""
+    """普通 → 管理员：请求一次 UAC，同意后退出旧实例、管理员新实例接管。
+
+    决策①：提权前若自启动走 Run 键，则让新实例把自启动迁移到"最高权限计划任务"，
+    以后登录静默管理员、不再弹 UAC；若原本没开自启动，则不建任务。
+    """
     global _running
     if _is_admin():
         user32.MessageBoxW(
@@ -978,15 +992,18 @@ def _restart_as_admin(hwnd):
         )
         return
     try:
+        migrate = _is_run_autostart_enabled()
         exe, args, cwd = _elevation_target()
-        os.environ["MOUSECYCLE_TAKEOVER"] = "1"
+        os.environ[ENV_TAKEOVER] = "1"
+        if migrate:
+            os.environ[ENV_SETUP_TASK] = "1"
         try:
             rc = shell32.ShellExecuteW(hwnd, "runas", exe, args, cwd, 1)
         finally:
-            os.environ.pop("MOUSECYCLE_TAKEOVER", None)
-        _log("restart as admin: ShellExecute(runas) rc=%s" % rc)
+            os.environ.pop(ENV_TAKEOVER, None)
+            os.environ.pop(ENV_SETUP_TASK, None)
+        _log("restart as admin: rc=%s migrate_task=%s" % (rc, migrate))
         if rc is not None and int(rc) > 32:
-            # 新实例已拉起（会在单实例检查里等旧实例释放互斥量）
             _running = False
             user32.DestroyWindow(hwnd)
         else:
@@ -1001,11 +1018,54 @@ def _restart_as_admin(hwnd):
         )
 
 
+def _drop_to_normal(hwnd):
+    """管理员 → 普通：删除最高权限任务、恢复 Run 键自启动，普通权限新实例接管。
+
+    决策②：降权后保留自启动，但退回 Run 键（下次登录普通权限、不弹 UAC）。
+    """
+    global _running
+    if not _is_admin():
+        user32.MessageBoxW(
+            hwnd, "当前不是管理员权限运行。", "MouseCycle", MB_OK | MB_ICONINFORMATION
+        )
+        return
+    had_task = _task_exists()
+    if had_task:
+        if not _delete_task():
+            user32.MessageBoxW(
+                hwnd, "删除计划任务失败，请手动删除名为 MouseCycle 的任务。",
+                "MouseCycle", MB_OK | MB_ICONWARNING,
+            )
+            return
+        # 决策②：原本任务方式开机自启 → 退回 Run 键保留自启动
+        if not _set_run_autostart(True):
+            _log("restore Run-key autostart failed after drop")
+    try:
+        exe, args, cwd = _elevation_target()
+        os.environ[ENV_TAKEOVER] = "1"
+        try:
+            # open：新实例继承当前令牌降级后的普通权限
+            rc = shell32.ShellExecuteW(hwnd, "open", exe, args, cwd, 1)
+        finally:
+            os.environ.pop(ENV_TAKEOVER, None)
+        _log("drop to normal: rc=%s had_task=%s" % (rc, had_task))
+        if rc is not None and int(rc) > 32:
+            _running = False
+            user32.DestroyWindow(hwnd)
+        else:
+            user32.MessageBoxW(
+                hwnd, "以普通权限重启失败。", "MouseCycle", MB_OK | MB_ICONWARNING
+            )
+    except Exception as exc:
+        _log("drop to normal failed: %r" % exc)
+        user32.MessageBoxW(hwnd, "降权失败。", "MouseCycle", MB_OK | MB_ICONWARNING)
+
+
 # ---------- 单实例与 DPI ----------
 def _acquire_single_instance():
     """创建命名 Mutex；已有一个实例在跑则返回 False。失败时放行(fail-open)。
 
-    “以管理员重启”时旧实例要等新进程起来后才退出，新进程带
+    提权/降权重启时旧实例要等新进程起来后才退出，新进程带
     MOUSECYCLE_TAKEOVER=1，允许短暂重试等待旧实例释放 Mutex。
     """
     global _mutex_handle
@@ -1044,7 +1104,7 @@ def _set_dpi_awareness():
         pass
 
 
-# ---------- 开机自启动 ----------
+# ---------- 开机自启动（Run 键 / 最高权限计划任务 双载体）----------
 def _autostart_command():
     if getattr(sys, "frozen", False):
         return '"%s"' % os.path.abspath(sys.executable)
@@ -1057,16 +1117,28 @@ def _autostart_command():
     return '"%s" "%s"' % (py, pyw)
 
 
-def _is_autostart_enabled(value_name=RUN_NAME):
+def _run_schtasks(args):
+    """执行 schtasks 子进程，返回 (成功, 输出文本)。不弹命令行窗口。"""
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            value, _ = winreg.QueryValueEx(key, value_name)
-        return value == _autostart_command()
-    except Exception:
-        return False
+        proc = subprocess.run(
+            ["schtasks.exe"] + list(args),
+            capture_output=True, text=True, timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode == 0, out.strip()
+    except Exception as exc:
+        _log("schtasks failed: %r" % exc)
+        return False, str(exc)
 
 
-def _set_autostart(enable, value_name=RUN_NAME):
+def _task_exists():
+    ok, _out = _run_schtasks(["/Query", "/TN", TASK_NAME])
+    return ok
+
+
+def _set_run_autostart(enable, value_name=RUN_NAME):
+    """写/删 HKCU Run 键。"""
     try:
         with winreg.CreateKeyEx(
             winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
@@ -1080,11 +1152,96 @@ def _set_autostart(enable, value_name=RUN_NAME):
                     winreg.DeleteValue(key, value_name)
                 except FileNotFoundError:
                     pass
-        _log("autostart %s" % ("enabled" if enable else "disabled"))
         return True
     except Exception as exc:
-        _log("autostart failed: %r" % exc)
+        _log("run autostart failed: %r" % exc)
         return False
+
+
+def _is_run_autostart_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, RUN_NAME)
+        return value == _autostart_command()
+    except Exception:
+        return False
+
+
+def _create_task():
+    """创建登录触发、最高权限运行的计划任务；路径含空格时用 /TR 原样传命令。"""
+    cmd = _autostart_command()
+    ok, out = _run_schtasks([
+        "/Create", "/TN", TASK_NAME, "/TR", cmd,
+        "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
+    ])
+    _log("create task: ok=%s out=%s" % (ok, out[:200]))
+    return ok
+
+
+def _delete_task():
+    ok, out = _run_schtasks(["/Delete", "/TN", TASK_NAME, "/F"])
+    _log("delete task: ok=%s out=%s" % (ok, out[:200]))
+    return ok
+
+
+def _task_command():
+    """读取计划任务当前执行的命令，失败返回空串。"""
+    ok, out = _run_schtasks(["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
+    if not ok:
+        return ""
+    for line in out.splitlines():
+        line = line.strip()
+        if line.lower().startswith("task to run:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def _resetup_task_if_needed():
+    """提权后调用：若需迁移则删 Run 键并建任务；路径已变则重建任务。"""
+    if os.environ.pop(ENV_SETUP_TASK, "") == "1":
+        if _set_run_autostart(False):
+            _log("migrated autostart from Run key to scheduled task")
+        ok = _create_task()
+        _say("已启用免 UAC 管理员启动；以后开机不再弹 UAC。" if ok
+             else "创建计划任务失败，已保留普通权限自启动。")
+        return
+    # 任务已存在但路径变了（用户搬过 exe）：静默重建，保证能启动
+    if _task_exists():
+        want = _autostart_command()
+        if _task_command() != want:
+            _log("task command changed, recreate: %r -> %r" % (_task_command(), want))
+            _create_task()
+
+
+def _autostart_mode():
+    """返回当前自启动载体：'task' 免UAC / 'run' 注册表 / 'none' 未开启。"""
+    if _task_exists():
+        return "task"
+    if _is_run_autostart_enabled():
+        return "run"
+    return "none"
+
+
+def _is_autostart_enabled():
+    return _autostart_mode() != "none"
+
+
+def _set_autostart(enable, value_name=RUN_NAME):
+    """托盘菜单开关。管理员态用计划任务，普通态用 Run 键。"""
+    if not enable:
+        ok_run = _set_run_autostart(False, value_name)
+        ok_task = _delete_task() if _task_exists() else True
+        _log("autostart disabled (run=%s task=%s)" % (ok_run, ok_task))
+        return ok_run and ok_task
+    if _is_admin():
+        ok = _create_task()
+        if ok:
+            _set_run_autostart(False, value_name)  # 避免两套同时启动
+        _log("autostart enabled via task: %s" % ok)
+        return ok
+    ok = _set_run_autostart(True, value_name)
+    _log("autostart enabled via Run key: %s" % ok)
+    return ok
 
 
 # ---------- 设置窗口 ----------
@@ -1208,7 +1365,10 @@ def _settings_wnd_proc(hwnd, msg, wParam, lParam):
                     )
             return 0
         if cid == IDC_ELEVATE:
-            _restart_as_admin(hwnd)
+            if _is_admin():
+                _drop_to_normal(hwnd)
+            else:
+                _restart_as_admin(hwnd)
             return 0
         if cid == IDC_SAVE:
             chk = user32.GetDlgItem(hwnd, IDC_FOLLOW)
@@ -1320,7 +1480,7 @@ def _show_settings_dialog(hmod):
 
         # 从目标客户区尺寸反算外框尺寸，保证底部按钮完整可见
         style = WS_CAPTION | WS_SYSMENU | WS_BORDER
-        client_w, client_h = 470, 670
+        client_w, client_h = 470, 700
         rc = RECT(0, 0, client_w, client_h)
         user32.AdjustWindowRectEx(ctypes.byref(rc), style, False, 0)
         w = rc.right - rc.left
@@ -1384,13 +1544,19 @@ def _show_settings_dialog(hmod):
         mk("Static", "添加当前程序：打开设置前正在使用的程序。",
            24, 526, 440, 20, SS_LEFT, 0)
 
+        _mode = _autostart_mode()
+        _mode_text = {"task": "任务计划程序（免 UAC 管理员）",
+                      "run": "注册表（普通权限）", "none": "未开启"}.get(_mode, "未开启")
         mk("Static", "运行权限：%s" % ("管理员" if _is_admin() else "普通用户"),
-           24, 562, 290, 20, SS_LEFT, IDC_ADMIN_STATUS)
-        mk("Button", "以管理员重启", 326, 558, 110, 26,
+           24, 558, 300, 20, SS_LEFT, IDC_ADMIN_STATUS)
+        mk("Static", "自启动方式：%s" % _mode_text,
+           24, 580, 440, 20, SS_LEFT, IDC_AUTOSTART_STATUS)
+        _elevate_text = "恢复普通权限" if _is_admin() else "以管理员运行（免重复 UAC）"
+        mk("Button", _elevate_text, 24, 606, 420, 26,
            BS_PUSHBUTTON | WS_TABSTOP, IDC_ELEVATE)
 
-        mk("Button", "保存", 250, 612, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE)
-        mk("Button", "取消", 360, 612, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_CANCEL)
+        mk("Button", "保存", 250, 648, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE)
+        mk("Button", "取消", 360, 648, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_CANCEL)
 
         chk = user32.GetDlgItem(hwnd, IDC_FOLLOW)
         if chk:
@@ -1432,8 +1598,13 @@ def _show_tray_menu(hwnd):
     if not hmenu:
         return
 
-    enabled = _is_autostart_enabled()
-    text = "开机自启动：已开启" if enabled else "开机自启动：已关闭"
+    mode = _autostart_mode()
+    if mode == "task":
+        text = "开机自启动：已开启（免 UAC 管理员）"
+    elif mode == "run":
+        text = "开机自启动：已开启"
+    else:
+        text = "开机自启动：已关闭"
     user32.AppendMenuW(hmenu, MF_STRING, 1, text)
     user32.AppendMenuW(hmenu, MF_STRING, 2, "设置…")
     user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -1453,7 +1624,7 @@ def _show_tray_menu(hwnd):
     _log("tray menu cmd=%s" % cmd)
 
     if cmd == 1:
-        _set_autostart(not enabled)
+        _set_autostart(mode == "none")
     elif cmd == 2:
         hmod = kernel32.GetModuleHandleW(None)
         try:
@@ -1704,7 +1875,7 @@ def main():
 
     # 默认普通权限运行：启动不申请管理员、不弹 UAC（exe 清单为 asInvoker）。
     # 普通窗口的跳屏/移窗均可用；需要移动“以管理员身份运行”的窗口时，
-    # 由设置窗口“以管理员重启”按钮手动请求一次 UAC。
+    # 由设置窗口“以管理员运行（免重复 UAC）”按钮请求提权。
     if not _acquire_single_instance():
         _say("MouseCycle 已在运行，本次启动退出。")
         _log("another instance running, exit")
@@ -1715,6 +1886,14 @@ def main():
     _running = True
     _log("starting (admin=%s cursor_follow=%s order=%r)"
          % (_is_admin(), _CURSOR_FOLLOW, _ORDER))
+
+    # 提权后的新实例：若带迁移标志，把自启动从 Run 键切到免 UAC 计划任务；
+    # 另校验已存在的任务路径是否失效（用户搬过 exe）。仅在管理员态处理。
+    if _is_admin():
+        try:
+            _resetup_task_if_needed()
+        except Exception as exc:
+            _log("resetup task failed: %r" % exc)
 
     hmod = kernel32.GetModuleHandleW(None)
     _hook_proc = HOOKPROC(_low_level_mouse_proc)
