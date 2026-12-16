@@ -4,7 +4,7 @@
 param(
     [string]$ZigExe = "zig",
     [string]$PythonExe = "python",
-    [string]$OutDir = (Join-Path $PSScriptRoot "..\dist_onedir\MouseCycle")
+    [string]$OutDir = (Join-Path $PSScriptRoot "..\dist_cpp\MouseCycle")
 )
 $ErrorActionPreference = "Stop"
 

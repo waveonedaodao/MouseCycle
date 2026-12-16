@@ -13,5 +13,8 @@ build_onedir/
 # 运行时配置（含个人白名单等数据，不入库）
 config.json
 
-# onedir 目录版产物（打包输出，不入库；交付时连同整目录一起拷出）
+# onedir 目录版产物（Python 版打包输出，不入库；交付时连同整目录一起拷出）
 dist_onedir/
+
+# C++ 版产物（不入库；交付时连同整目录一起拷出）
+dist_cpp/
