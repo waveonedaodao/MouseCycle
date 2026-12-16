@@ -21,7 +21,8 @@ def preserve_state():
     env = dict(os.environ)
     argv = list(sys.argv)
     attrs = ("kernel32", "advapi32", "shell32", "user32",
-             "_is_admin", "_running", "_pending_takeover", "_pending_setup_task")
+             "_is_admin", "_running", "_pending_takeover", "_pending_setup_task",
+             "_spawn_normal_self", "_spawn_normal_by_task", "_run_schtasks")
     saved = {name: getattr(mc, name) for name in attrs}
     try:
         yield
@@ -223,6 +224,55 @@ def test_drop_to_normal_exits_old_instance_on_success():
         assert mc._running is False
 
 
+def test_limited_task_command_uses_cli_takeover():
+    with preserve_state():
+        calls = []
+
+        def fake_run(args):
+            calls.append(list(args))
+            return True, ""
+
+        mc._run_schtasks = fake_run
+        result = mc._spawn_normal_by_task(
+            r"C:\Apps\MouseCycle\MouseCycle.exe",
+            "--mousecycle-takeover",
+            r"C:\Apps\MouseCycle",
+        )
+        assert result is True
+        create = calls[0]
+        assert create[0] == "/Create"
+        assert create[create.index("/RL") + 1] == "LIMITED"
+        assert "/IT" in create
+        command = create[create.index("/TR") + 1]
+        assert "--mousecycle-takeover" in command
+        assert calls[1][0] == "/Run"
+        assert calls[2][0] == "/Delete"
+
+
+def test_drop_to_normal_falls_back_to_limited_task():
+    with preserve_state():
+        mc._is_admin = lambda: True
+        mc._task_exists = lambda: False
+
+        def fail_token(*_args):
+            raise PermissionError(5, "拒绝访问。")
+
+        mc._spawn_normal_self = fail_token
+        mc._spawn_normal_by_task = lambda *args: True
+
+        class FakeUser32:
+            def MessageBoxW(self, *_args):
+                return 0
+
+            def DestroyWindow(self, _hwnd):
+                return True
+
+        mc.user32 = FakeUser32()
+        mc._running = True
+        mc._drop_to_normal(None)
+        assert mc._running is False
+
+
 def main():
     tests = [
         test_restart_flags_and_target,
@@ -232,6 +282,8 @@ def main():
         test_elevated_restart_resets_pyi_environment,
         test_drop_to_normal_uses_medium_token_and_cli_takeover,
         test_drop_to_normal_exits_old_instance_on_success,
+        test_limited_task_command_uses_cli_takeover,
+        test_drop_to_normal_falls_back_to_limited_task,
     ]
     for test in tests:
         test()

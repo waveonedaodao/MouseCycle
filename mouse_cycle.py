@@ -17,7 +17,8 @@ mouse_cycle.py
   该按钮在已开启自启动时，会把自启动迁移为任务计划程序的最高权限任务，
   以后开机静默管理员、不再弹 UAC；点“恢复普通权限”则删任务、退回 Run 键。
   重启自身时按 PyInstaller 要求重置 onefile 运行环境，避免旧 _MEI 临时目录
-  被新实例占用；降权通过复制 explorer.exe 的标准用户令牌实现，真正回到普通权限。
+  被新实例占用；降权优先复制 explorer.exe 的标准用户令牌，失败时回退到
+  一次性 LIMITED 计划任务，确保真正回到普通权限。
 
 - 任务栏通知区（托盘）图标，右键菜单：开机自启动 / 设置… / 退出。
 - 设置窗口：
@@ -182,10 +183,11 @@ OFN_HIDEREADONLY = 0x00000004
 OFN_NOCHANGEDIR = 0x00000008
 OFN_ENABLESIZING = 0x00800000
 
-APP_VERSION = "3.5.1"
+APP_VERSION = "3.5.2"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "MouseCycle"
-TASK_NAME = "MouseCycle"                       # 任务计划程序里的任务名
+TASK_NAME = "MouseCycle"                       # 免 UAC 自启动任务
+DROP_TASK_NAME = "MouseCycleDrop"              # 降权时的一次性 LIMITED 任务
 MUTEX_NAME = r"Local\MouseCycle_SingleInstance"
 
 # 提权/降权重启意图：命令行参数为主，环境变量仅为兼容旧启动路径保留
@@ -1278,6 +1280,28 @@ def _spawn_normal_self(exe, args, cwd):
         kernel32.CloseHandle(process)
 
 
+def _spawn_normal_by_task(exe, args, cwd):
+    """降权备用路径：用一次性 LIMITED 计划任务启动标准权限新实例。
+
+    令牌复制路径在部分安全软件/域策略环境会被拒绝；计划任务与本项目已有的
+    免 UAC 自启动走同一套 schtasks，权限更可控。任务只在 /Run 期间存在。
+    """
+    command = ('"%s" %s' % (exe, args)).strip() if args else '"%s"' % exe
+    ok, out = _run_schtasks([
+        "/Create", "/TN", DROP_TASK_NAME, "/TR", command,
+        "/SC", "ONCE", "/ST", "00:00", "/RL", "LIMITED", "/IT", "/F",
+    ])
+    if not ok:
+        raise RuntimeError("create LIMITED task failed: %s" % out[:200])
+    try:
+        ok, out = _run_schtasks(["/Run", "/TN", DROP_TASK_NAME])
+        if not ok:
+            raise RuntimeError("run LIMITED task failed: %s" % out[:200])
+    finally:
+        _run_schtasks(["/Delete", "/TN", DROP_TASK_NAME, "/F"])
+    return True
+
+
 def _restart_as_admin(hwnd):
     """普通 → 管理员：请求一次 UAC，同意后退出旧实例、管理员新实例接管。"""
     global _running
@@ -1327,8 +1351,16 @@ def _drop_to_normal(hwnd):
             _log("restore Run-key autostart failed after drop")
     try:
         exe, args, cwd = _elevation_target(True, False)
-        pid = _spawn_normal_self(exe, args, cwd)
-        _log("drop to normal: pid=%s had_task=%s" % (pid, had_task))
+        errors = []
+        try:
+            pid = _spawn_normal_self(exe, args, cwd)
+            method = "token"
+        except Exception as exc:
+            errors.append("token: %r" % exc)
+            _log("drop via token failed, fallback to LIMITED task: %r" % exc)
+            pid = _spawn_normal_by_task(exe, args, cwd)
+            method = "task"
+        _log("drop to normal: pid=%s method=%s had_task=%s" % (pid, method, had_task))
         if pid:
             _running = False
             user32.DestroyWindow(hwnd)
@@ -1341,7 +1373,7 @@ def _drop_to_normal(hwnd):
         _log("drop to normal failed: %r" % exc)
         user32.MessageBoxW(
             hwnd,
-            "降权失败，当前仍以管理员权限运行。请检查 explorer.exe 是否正在运行。",
+            "降权失败，当前仍以管理员权限运行。\n%s" % str(exc)[:200],
             "MouseCycle", MB_OK | MB_ICONWARNING,
         )
 
