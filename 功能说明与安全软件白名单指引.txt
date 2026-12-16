@@ -22,8 +22,9 @@ UAC）”，在 UAC 提示中选“是”即可以管理员身份运行；权限
 建议把 MouseCycle.exe 放在当前用户可写的目录（如 D:\Tools\MouseCycle 或用户目录），
 不要放在 Program Files 等受保护目录，否则普通权限下“保存”可能写不进 config.json。
 
-全部功能由纯 Python 标准库 + ctypes 调用 Win32 API 实现，无网络访问、无数据收集、
-无文件外传。配置文件 config.json 与日志 mouse_cycle.log 仅存放在 exe 同目录。
+全部功能由纯 C++ 直接调用 Win32 API 实现，静态编译为单个 MouseCycle.exe，无第三方
+运行库依赖、无网络访问、无数据收集、无文件外传。配置文件 config.json 与日志
+mouse_cycle.log 仅存放在 exe 同目录。
 
 二、为什么会被安全软件误报
 ------------------------------------------------
@@ -81,7 +82,7 @@ SmartScreen "Windows 已保护你的电脑"：
 
 四、审计与验证建议
 ------------------------------------------------
-  * 源码完全公开（mouse_cycle.py），可逐行核对上述 API 调用，无混淆、无加壳。
+  * 源码完全公开（cpp\mouse_cycle.cpp），可逐行核对上述 API 调用，无混淆、无加壳。
   * 可用进程监视器（Process Monitor）验证：本程序除读取 config.json、写 mouse_cycle.log、
     读写上述注册表键外，无其他文件系统/网络行为。
   * 如需彻底去除自启动能力：托盘关闭自启动即可；或手动删除注册表 MouseCycle 键值，
