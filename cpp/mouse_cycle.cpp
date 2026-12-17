@@ -11,7 +11,7 @@
 // - Ctrl+左键+右键同时按下：当前前台窗口移到下一块屏幕中央；两键按下点相距须<=5px（原地）
 //   才执行，鼠标已移动则丢弃。
 // - 托盘图标右键菜单：开机自启动 / 设置… / 退出；双击打开设置
-// - 设置窗口（标题：MouseCycle多屏鼠标切换_设置   作者：waveone  版本：1.0.0）：
+// - 设置窗口（标题：MouseCycle多屏鼠标切换_设置   作者：waveone  版本：1.0.1）：
 //   屏幕切换顺序；光标跳转/移窗行为（三个功能各有启用开关：jump_enabled / combo_move_enabled /
 //   swipe_enabled，默认全开；左右/上下平移方向；设定范围 30-600；光标随窗口一起移动）；
 //   白名单；运行权限。
@@ -207,6 +207,26 @@ static HANDLE g_log_event = nullptr;
 static HANDLE g_log_thread = nullptr;
 static std::deque<std::wstring> g_log_queue;
 static bool g_log_stop = false;
+
+// ---------- 界面语言（跟随系统语言，可用配置 lang=zh/en 强制）----------
+enum UiLang { UI_LANG_ZH = 0, UI_LANG_EN = 1 };
+static UiLang g_ui_lang = UI_LANG_ZH;
+static std::wstring g_lang_setting = L"auto";  // auto / zh / en
+
+static void apply_language_setting() {
+    if (g_lang_setting == L"zh") {
+        g_ui_lang = UI_LANG_ZH;
+    } else if (g_lang_setting == L"en") {
+        g_ui_lang = UI_LANG_EN;
+    } else {
+        LANGID lid = GetUserDefaultUILanguage();
+        g_ui_lang = (PRIMARYLANGID(lid) == LANG_CHINESE) ? UI_LANG_ZH : UI_LANG_EN;
+    }
+}
+static bool is_en() { return g_ui_lang == UI_LANG_EN; }
+static std::wstring tr(const wchar_t* zh, const wchar_t* en) {
+    return std::wstring(g_ui_lang == UI_LANG_EN ? en : zh);
+}
 
 // ---------- 前向声明 ----------
 static void log_msg(const std::wstring& msg);
@@ -807,6 +827,8 @@ static std::vector<int> normalize_order(const std::vector<int>& order, int count
 }
 
 static void reset_config_defaults() {
+    g_lang_setting = L"auto";
+    apply_language_setting();
     g_has_order = false;
     g_order.clear();
     g_log_enabled = false;
@@ -822,6 +844,11 @@ static void reset_config_defaults() {
 
 static void apply_config_json(const JVal& root) {
     if (root.type != JVal::OBJ) return;
+    if (const JVal* lg = root.get(L"lang")) {
+        if (lg->type == JVal::STR && (lg->s == L"zh" || lg->s == L"en" || lg->s == L"auto"))
+            g_lang_setting = lg->s;
+        apply_language_setting();
+    }
     if (const JVal* v = root.get(L"log")) g_log_enabled = truthy(v);
     if (const JVal* order = root.get(L"order")) {
         if (order->type == JVal::ARR && !order->arr.empty()) {
@@ -945,6 +972,7 @@ static bool save_config() {
     }
     s += L",\n";
     s += std::wstring(L"  \"cursor_follow_on_move\": ") + (g_cursor_follow ? L"true" : L"false") + L",\n";
+    s += std::wstring(L"  \"lang\": \"") + g_lang_setting + L"\",\n";
     s += std::wstring(L"  \"swipe_distance\": ") + std::to_wstring(g_swipe_distance) + L",\n";
     s += std::wstring(L"  \"swipe_axis\": \"") + (g_swipe_vertical ? L"vertical" : L"horizontal") + L"\",\n";
     s += std::wstring(L"  \"jump_enabled\": ") + (g_jump_enabled ? L"true" : L"false") + L",\n";
@@ -1129,11 +1157,13 @@ static std::wstring browse_exe_path(HWND hwnd) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFilter = is_en() ? L"Executable (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
+                              : L"可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrFile = buf;
     ofn.nMaxFile = 2048;
-    ofn.lpstrTitle = L"选择要加入白名单的可执行程序";
+    ofn.lpstrTitle = is_en() ? L"Select an executable to add to the whitelist"
+                             : L"选择要加入白名单的可执行程序";
     ofn.lpstrDefExt = L"exe";
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
                 OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_ENABLESIZING;
@@ -1474,8 +1504,10 @@ static void resetup_task_if_needed() {
     if (g_pending_setup_task) {
         if (set_run_autostart(false)) log_msg(L"migrated autostart from Run key to scheduled task");
         bool ok = create_task();
-        say(ok ? L"已启用免 UAC 管理员启动；以后开机不再弹 UAC。"
-               : L"创建计划任务失败，已保留普通权限自启动。");
+        say(ok ? tr(L"已启用免 UAC 管理员启动；以后开机不再弹 UAC。",
+                    L"UAC-free admin startup enabled; future logons will not prompt UAC.")
+               : tr(L"创建计划任务失败，已保留普通权限自启动。",
+                    L"Failed to create scheduled task; standard autostart kept."));
         return;
     }
     if (task_exists()) {
@@ -1760,7 +1792,8 @@ static bool spawn_normal_by_task(const std::wstring& exe, const std::wstring& ar
 
 static void restart_as_admin(HWND hwnd) {
     if (is_admin()) {
-        msgbox(hwnd, L"当前已经以管理员身份运行。", MB_OK | MB_ICONINFORMATION);
+        msgbox(hwnd, tr(L"当前已经以管理员身份运行。", L"Already running as administrator."),
+               MB_OK | MB_ICONINFORMATION);
         return;
     }
     try {
@@ -1774,27 +1807,34 @@ static void restart_as_admin(HWND hwnd) {
             g_running = false;
             DestroyWindow(hwnd);
         } else {
-            msgbox(hwnd, L"未能获得管理员权限（可能取消了 UAC 确认）。",
+            msgbox(hwnd,
+                   tr(L"未能获得管理员权限（可能取消了 UAC 确认）。",
+                      L"Failed to get administrator privileges (the UAC prompt may have been cancelled)."),
                    MB_OK | MB_ICONWARNING);
         }
     } catch (const AppError& e) {
         log_msg(L"restart as admin failed: " + e.msg);
-        msgbox(hwnd, L"请求管理员权限失败。", MB_OK | MB_ICONWARNING);
+        msgbox(hwnd, tr(L"请求管理员权限失败。", L"Failed to request administrator privileges."),
+               MB_OK | MB_ICONWARNING);
     } catch (...) {
         log_msg(L"restart as admin failed: unknown");
-        msgbox(hwnd, L"请求管理员权限失败。", MB_OK | MB_ICONWARNING);
+        msgbox(hwnd, tr(L"请求管理员权限失败。", L"Failed to request administrator privileges."),
+               MB_OK | MB_ICONWARNING);
     }
 }
 
 static void drop_to_normal(HWND hwnd) {
     if (!is_admin()) {
-        msgbox(hwnd, L"当前不是管理员权限运行。", MB_OK | MB_ICONINFORMATION);
+        msgbox(hwnd, tr(L"当前不是管理员权限运行。", L"Not running with administrator privileges."),
+               MB_OK | MB_ICONINFORMATION);
         return;
     }
     bool had_task = task_exists();
     if (had_task) {
         if (!delete_task()) {
-            msgbox(hwnd, L"删除计划任务失败，请手动删除名为 MouseCycle 的任务。",
+            msgbox(hwnd,
+                   tr(L"删除计划任务失败，请手动删除名为 MouseCycle 的任务。",
+                      L"Failed to delete the scheduled task. Please remove the task named MouseCycle manually."),
                    MB_OK | MB_ICONWARNING);
             return;
         }
@@ -1819,16 +1859,23 @@ static void drop_to_normal(HWND hwnd) {
             g_running = false;
             DestroyWindow(hwnd);
         } else {
-            msgbox(hwnd, L"以普通权限重启失败，当前仍以管理员权限运行。",
+            msgbox(hwnd,
+                   tr(L"以普通权限重启失败，当前仍以管理员权限运行。",
+                      L"Failed to restart as standard user; still running as administrator."),
                    MB_OK | MB_ICONWARNING);
         }
     } catch (const AppError& e) {
         log_msg(L"drop to normal failed: " + e.msg);
-        msgbox(hwnd, L"降权失败，当前仍以管理员权限运行。\n" + e.msg.substr(0, 200),
+        msgbox(hwnd,
+               tr(L"降权失败，当前仍以管理员权限运行。\n",
+                  L"Failed to drop privileges; still running as administrator.\n") +
+                   e.msg.substr(0, 200),
                MB_OK | MB_ICONWARNING);
     } catch (...) {
         log_msg(L"drop to normal failed: unknown");
-        msgbox(hwnd, L"降权失败，当前仍以管理员权限运行。", MB_OK | MB_ICONWARNING);
+        msgbox(hwnd, tr(L"降权失败，当前仍以管理员权限运行。",
+                        L"Failed to drop privileges; still running as administrator."),
+               MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -1918,20 +1965,20 @@ static std::pair<HICON, bool> load_mouse_icon(int size) {
 // ---------- 设置窗口 ----------
 static std::wstring monitor_label(int pos_idx) {
     const auto& m = g_settings_monitors[(size_t)pos_idx];
-    std::wstring label = L"屏幕" + std::to_wstring(m.display_num);
+    std::wstring label = tr(L"屏幕", L"Screen ") + std::to_wstring(m.display_num);
     label += L" · " + std::to_wstring(m.right - m.left) + L"x" + std::to_wstring(m.bottom - m.top);
-    if (m.primary) label += L" · 主屏";
+    if (m.primary) label += tr(L" · 主屏", L" · Primary");
     return label;
 }
 
 static void settings_update_order_text(HWND hwnd) {
     std::vector<std::wstring> parts;
     for (int pos_idx : g_settings_order) {
-        parts.push_back(L"屏幕" +
+        parts.push_back(tr(L"屏幕", L"Screen ") +
                         std::to_wstring(g_settings_monitors[(size_t)pos_idx].display_num));
     }
     if (!parts.empty()) parts.push_back(parts[0]);
-    std::wstring text = L"当前顺序：";
+    std::wstring text = tr(L"当前顺序：", L"Current order: ");
     for (size_t i = 0; i < parts.size(); ++i) {
         if (i) text += L" → ";
         text += parts[i];
@@ -1970,7 +2017,7 @@ static void settings_refresh_whitelist_list(HWND hwnd, int select) {
     if (!lst) return;
     SendMessageW(lst, LB_RESETCONTENT, 0, 0);
     for (auto& entry : g_settings_whitelist) {
-        std::wstring label = entry.empty() ? L"(空)" : entry;
+        std::wstring label = entry.empty() ? tr(L"(空)", L"(empty)") : entry;
         SendMessageW(lst, LB_ADDSTRING, 0, (LPARAM)label.c_str());
     }
     if (!g_settings_whitelist.empty())
@@ -2192,7 +2239,7 @@ static void show_settings_dialog(HINSTANCE hmod) {
     }
 
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_BORDER;
-    int client_w = 560, client_h = 760;
+    int client_w = is_en() ? 720 : 560, client_h = 760;
     RECT rc{0, 0, client_w, client_h};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int w = rc.right - rc.left;
@@ -2201,9 +2248,10 @@ static void show_settings_dialog(HINSTANCE hmod) {
     int sh = GetSystemMetrics(SM_CYSCREEN);
     int x = (sw - w) / 2;
     int y = (sh - h) / 2;
-    HWND hwnd = CreateWindowExW(0, SETTINGS_CLASS_NAME,
-                                L"MouseCycle多屏鼠标切换_设置   作者：waveone  版本：1.0.0",
-                                style, x, y, w, h, NULL, NULL, hmod, NULL);
+    std::wstring title = tr(L"MouseCycle多屏鼠标切换_设置   作者：waveone  版本：1.0.1",
+                            L"MouseCycle Settings - author: waveone  version: 1.0.1");
+    HWND hwnd = CreateWindowExW(0, SETTINGS_CLASS_NAME, title.c_str(), style, x, y, w, h,
+                                NULL, NULL, hmod, NULL);
     if (!hwnd) {
         log_msg(L"settings window create failed: " + std::to_wstring(GetLastError()));
         return;
@@ -2238,56 +2286,84 @@ static void show_settings_dialog(HINSTANCE hmod) {
     };
 
     // 第一部分：屏幕切换顺序
-    mk_head(L"屏幕切换顺序（选中后用箭头调整）", 20, 14, 520, 22);
-    mk(L"ListBox", L"", 24, 42, 380, 130, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
-       IDC_LIST);
-    mk(L"Button", L"上移", 416, 46, 110, 30, BS_PUSHBUTTON | WS_TABSTOP, IDC_UP);
-    mk(L"Button", L"下移", 416, 84, 110, 30, BS_PUSHBUTTON | WS_TABSTOP, IDC_DOWN);
-    mk(L"Static", L"", 24, 176, 520, 22, SS_LEFT, IDC_ORDER_TEXT);
+    mk_head(tr(L"屏幕切换顺序（选中后用箭头调整）",
+               L"Screen switch order (select, then use the arrows)").c_str(),
+            20, 14, client_w - 40, 22);
+    mk(L"ListBox", L"", 24, 42, client_w - 180, 130,
+       LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP, IDC_LIST);
+    mk(L"Button", tr(L"上移", L"Move Up").c_str(), client_w - 144, 46, 110, 30,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_UP);
+    mk(L"Button", tr(L"下移", L"Move Down").c_str(), client_w - 144, 84, 110, 30,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_DOWN);
+    mk(L"Static", L"", 24, 176, client_w - 40, 22, SS_LEFT, IDC_ORDER_TEXT);
 
     // 第二部分：光标跳转/移窗行为
-    mk_head(L"光标跳转/移窗行为", 20, 206, 520, 22);
-    mk(L"Button", L"启用光标跳转（Ctrl+鼠标右键单击移动光标）", 24, 234, 510, 24,
-       BS_AUTOCHECKBOX | WS_TABSTOP, IDC_JUMP_ENABLE);
-    mk(L"Button", L"启用组合键移窗（Ctrl+鼠标左右键同时按下，移动当前激活窗口）", 24, 262, 510, 24,
-       BS_AUTOCHECKBOX | WS_TABSTOP, IDC_COMBO_ENABLE);
-    mk(L"Button", L"启用滑动移窗（Ctrl+右键滑动移动当前激活窗口）", 24, 290, 510, 24,
-       BS_AUTOCHECKBOX | WS_TABSTOP, IDC_SWIPE_ENABLE);
+    mk_head(tr(L"光标跳转/移窗行为", L"Cursor jump / window move behavior").c_str(),
+            20, 206, client_w - 40, 22);
+    mk(L"Button",
+       tr(L"启用光标跳转（Ctrl+鼠标右键单击移动光标）",
+          L"Enable cursor jump (Ctrl + right-click moves the cursor)").c_str(),
+       24, 234, client_w - 50, 24, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_JUMP_ENABLE);
+    mk(L"Button",
+       tr(L"启用组合键移窗（Ctrl+鼠标左右键同时按下，移动当前激活窗口）",
+          L"Enable combo move (Ctrl + left & right buttons moves the active window)").c_str(),
+       24, 262, client_w - 50, 24, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_COMBO_ENABLE);
+    mk(L"Button",
+       tr(L"启用滑动移窗（Ctrl+右键滑动移动当前激活窗口）",
+          L"Enable swipe move (Ctrl + right-button swipe moves the active window)").c_str(),
+       24, 290, client_w - 50, 24, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_SWIPE_ENABLE);
     // 平移方向与设定范围放在同一行
-    mk(L"Button", L"左右平移", 24, 324, 90, 22,
+    mk(L"Button", tr(L"左右平移", L"Horizontal").c_str(), 24, 324, 90, 22,
        BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, IDC_SWIPE_H);
-    mk(L"Button", L"上下平移", 120, 324, 90, 22,
+    mk(L"Button", tr(L"上下平移", L"Vertical").c_str(), 120, 324, 90, 22,
        BS_AUTORADIOBUTTON | WS_TABSTOP, IDC_SWIPE_V);
-    mk(L"Static", L"设定范围（30-600像素）：", 224, 324, 180, 22, SS_LEFT, 0);
+    mk(L"Static", tr(L"设定范围（30-600像素）：", L"Distance (30-600 px):").c_str(),
+       224, 324, 180, 22, SS_LEFT, 0);
     mk(L"Edit", L"", 406, 322, 40, 22, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_SWIPE_DIST);
-    mk(L"Button", L"选中则鼠标随窗口一起移动", 24, 354, 510, 24,
-       BS_AUTOCHECKBOX | WS_TABSTOP, IDC_FOLLOW);
+    mk(L"Button", tr(L"选中则鼠标随窗口一起移动", L"Move the cursor with the window").c_str(),
+       24, 354, client_w - 50, 24, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_FOLLOW);
 
     // 第三部分：白名单功能
-    mk_head(L"白名单功能（纳入白名单的程序不生效任何行为）", 20, 390, 530, 22);
-    mk(L"Button", L"启用白名单", 24, 418, 510, 24, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_WL_ENABLE);
-    mk(L"Edit", L"", 24, 448, 380, 24, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_WL_EDIT);
-    mk(L"Button", L"手动添加", 416, 448, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_ADD);
-    mk(L"ListBox", L"", 24, 478, 380, 108, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
-       IDC_WL_LIST);
-    mk(L"Button", L"浏览 exe…", 416, 478, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_BROWSE);
-    mk(L"Button", L"移除", 416, 508, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_REMOVE);
+    mk_head(tr(L"白名单功能（纳入白名单的程序不生效任何行为）",
+               L"Whitelist (gestures are ignored for listed programs)").c_str(),
+            20, 390, client_w - 30, 22);
+    mk(L"Button", tr(L"启用白名单", L"Enable whitelist").c_str(), 24, 418, client_w - 50, 24,
+       BS_AUTOCHECKBOX | WS_TABSTOP, IDC_WL_ENABLE);
+    mk(L"Edit", L"", 24, 448, client_w - 180, 24, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+       IDC_WL_EDIT);
+    mk(L"Button", tr(L"手动添加", L"Add").c_str(), client_w - 144, 448, 110, 24,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_ADD);
+    mk(L"ListBox", L"", 24, 478, client_w - 180, 108,
+       LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP, IDC_WL_LIST);
+    mk(L"Button", tr(L"浏览 exe…", L"Browse exe…").c_str(), client_w - 144, 478, 110, 24,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_BROWSE);
+    mk(L"Button", tr(L"移除", L"Remove").c_str(), client_w - 144, 508, 110, 24,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_REMOVE);
 
     // 第四部分：运行权限
-    mk_head(L"运行权限（以管理员权限运行的程序窗口，需要本软件提权至管理员运行）", 20, 600, 530, 22);
+    mk_head(tr(L"运行权限（以管理员权限运行的程序窗口，需要本软件提权至管理员运行）",
+               L"Run privileges (administrator windows require elevating this app to administrator)")
+                .c_str(),
+            20, 600, client_w - 30, 22);
     int mode = autostart_mode();
-    const wchar_t* mode_text = L"未开启";
-    if (mode == 1) mode_text = L"任务计划程序（免 UAC 管理员）";
-    else if (mode == 2) mode_text = L"注册表（普通权限）";
-    mk(L"Static",
-       (std::wstring(L"运行权限：") + (is_admin() ? L"管理员" : L"普通用户")).c_str(),
-       24, 628, 300, 20, SS_LEFT, IDC_ADMIN_STATUS);
-    mk(L"Static", (std::wstring(L"自启动方式：") + mode_text).c_str(),
-       24, 650, 510, 20, SS_LEFT, IDC_AUTOSTART_STATUS);
-    const wchar_t* elevate_text = is_admin() ? L"恢复普通权限" : L"以管理员运行（免重复 UAC）";
-    mk(L"Button", elevate_text, 24, 676, 510, 26, BS_PUSHBUTTON | WS_TABSTOP, IDC_ELEVATE);
-    mk(L"Button", L"保存", 340, 716, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
-    mk(L"Button", L"取消", 450, 716, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_CANCEL);
+    std::wstring mode_text = tr(L"未开启", L"Off");
+    if (mode == 1) mode_text = tr(L"任务计划程序（免 UAC 管理员）", L"Task Scheduler (UAC-free admin)");
+    else if (mode == 2) mode_text = tr(L"注册表（普通权限）", L"Registry (standard)");
+    std::wstring admin_text = tr(L"运行权限：", L"Privileges: ") +
+                              (is_admin() ? tr(L"管理员", L"Administrator")
+                                          : tr(L"普通用户", L"Standard user"));
+    mk(L"Static", admin_text.c_str(), 24, 628, 300, 20, SS_LEFT, IDC_ADMIN_STATUS);
+    std::wstring auto_text = tr(L"自启动方式：", L"Autostart: ") + mode_text;
+    mk(L"Static", auto_text.c_str(), 24, 650, client_w - 50, 20, SS_LEFT, IDC_AUTOSTART_STATUS);
+    std::wstring elevate_text = is_admin()
+        ? tr(L"恢复普通权限", L"Return to standard privileges")
+        : tr(L"以管理员运行（免重复 UAC）", L"Run as administrator (no repeated UAC)");
+    mk(L"Button", elevate_text.c_str(), 24, 676, client_w - 50, 26,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_ELEVATE);
+    mk(L"Button", tr(L"保存", L"Save").c_str(), client_w - 220, 716, 100, 32,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
+    mk(L"Button", tr(L"取消", L"Cancel").c_str(), client_w - 110, 716, 100, 32,
+       BS_PUSHBUTTON | WS_TABSTOP, IDC_CANCEL);
 
     HWND chk = GetDlgItem(hwnd, (int)IDC_FOLLOW);
     if (chk)
@@ -2348,15 +2424,15 @@ static void show_tray_menu(HWND hwnd) {
     int mode = autostart_mode();
     std::wstring text;
     if (mode == 1)
-        text = L"开机自启动：已开启（免 UAC 管理员）";
+        text = tr(L"开机自启动：已开启（免 UAC 管理员）", L"Start with Windows: On (UAC-free admin)");
     else if (mode == 2)
-        text = L"开机自启动：已开启";
+        text = tr(L"开机自启动：已开启", L"Start with Windows: On");
     else
-        text = L"开机自启动：已关闭";
+        text = tr(L"开机自启动：已关闭", L"Start with Windows: Off");
     AppendMenuW(hmenu, MF_STRING, 1, text.c_str());
-    AppendMenuW(hmenu, MF_STRING, 2, L"设置…");
+    AppendMenuW(hmenu, MF_STRING, 2, tr(L"设置…", L"Settings…").c_str());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hmenu, MF_STRING, 3, L"退出");
+    AppendMenuW(hmenu, MF_STRING, 3, tr(L"退出", L"Exit").c_str());
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -2477,7 +2553,9 @@ static bool create_tray_icon(HINSTANCE hmod, DWORD& err_out) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = TRAY_MSG;
     nid.hIcon = hicon;
-    const wchar_t* tip = L"双击进入设置界面；点击右键选择是否随Windows启动";
+    const wchar_t* tip = is_en()
+        ? L"Double-click to open Settings; right-click to toggle start with Windows"
+        : L"双击进入设置界面；点击右键选择是否随Windows启动";
     wcsncpy(nid.szTip, tip, 127);
     nid.szTip[127] = L'\0';
 
@@ -2711,6 +2789,7 @@ static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lP
 
 // ---------- 入口 ----------
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
+    apply_language_setting();  // 先按系统语言给出默认值；load_config 后按 config 的 lang 修正
     g_exe_path = get_exe_path();
     g_app_dir = dirname_of(g_exe_path);
     // H1：配置/日志移到 %APPDATA%\MouseCycle，exe 可放受保护目录。
@@ -2725,7 +2804,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     set_dpi_awareness();
 
     if (!acquire_single_instance()) {
-        say(L"MouseCycle 已在运行，本次启动退出。");
+        say(tr(L"MouseCycle 已在运行，本次启动退出。",
+               L"MouseCycle is already running; exiting this instance."));
         log_msg(L"another instance running, exit");
         stop_log_thread();
         return 0;
@@ -2755,7 +2835,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     g_hook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, hmod, 0);
     if (!g_hook) {
         DWORD e = GetLastError();
-        say(L"安装鼠标钩子失败，错误码: " + std::to_wstring(e));
+        say(tr(L"安装鼠标钩子失败，错误码: ", L"Failed to install mouse hook, error code: ") +
+            std::to_wstring(e));
         log_msg(L"SetWindowsHookEx failed: " + std::to_wstring(e));
         stop_log_thread();
         return 1;
@@ -2764,15 +2845,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     DWORD tray_err = 0;
     bool tray_ok = create_tray_icon(hmod, tray_err);
     if (!tray_ok) {
-        say(L"托盘图标创建失败，错误码: " + std::to_wstring(tray_err) + L"（热键仍可用）");
+        say(tr(L"托盘图标创建失败，错误码: ", L"Failed to create tray icon, error code: ") +
+            std::to_wstring(tray_err) + tr(L"（热键仍可用）", L" (gestures still work)"));
         log_msg(L"tray icon failed: " + std::to_wstring(tray_err));
     }
 
-    say(std::wstring(L"已启动：Ctrl+右键松开=光标跳下一屏；Ctrl+右键") +
-        (g_swipe_vertical ? L"上下" : L"左右") +
-        L"滑动=活动窗口切到上/下一屏（上/左=上一个，下/右=下一个）；Ctrl+左键+右键原地=移窗。");
-    say(L"托盘图标右键菜单：开机自启动 / 设置 / 退出；双击图标打开设置。");
-    if (g_log_enabled) say(L"日志文件: " + g_log_path);
+    say(tr(L"已启动：Ctrl+右键松开=光标跳下一屏；Ctrl+右键",
+           L"Started: Ctrl + right-click release = jump cursor to next screen; Ctrl + right-click ") +
+        tr(g_swipe_vertical ? L"上下" : L"左右",
+           g_swipe_vertical ? L"up/down" : L"left/right") +
+        tr(L"滑动=活动窗口切到上/下一屏（上/左=上一个，下/右=下一个）；Ctrl+左键+右键原地=移窗。",
+           L" swipe = move active window to prev/next screen (up/left = prev, down/right = next); "
+           L"Ctrl + left + right in place = move window."));
+    say(tr(L"托盘图标右键菜单：开机自启动 / 设置 / 退出；双击图标打开设置。",
+           L"Tray menu: Start with Windows / Settings / Exit; double-click the icon to open Settings."));
+    if (g_log_enabled) say(tr(L"日志文件: ", L"Log file: ") + g_log_path);
     trim_working_set();
 
     // 阻塞式消息循环：平时 0 唤醒，不再每 10ms 轮询；低级鼠标钩子回调仍由本线程消息泵驱动。
@@ -2794,7 +2881,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
         g_mutex = nullptr;
     }
     log_msg(L"stopped");
-    say(L"已退出。");
+    say(tr(L"已退出。", L"Exited."));
     stop_log_thread();
     return 0;
 }

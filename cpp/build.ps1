@@ -45,5 +45,5 @@ if (Test-Path $oldIco) { Remove-Item $oldIco -Force }
 # Ship the bilingual usage guide (README.md) with the exe; drop the retired whitelist guide.
 $readme = Join-Path $root "README.md"
 if (Test-Path $readme) { Copy-Item $readme (Join-Path $OutDir "README.md") -Force }
-Get-ChildItem $OutDir -Filter "*.txt" -File | Remove-Item -Force
+Get-ChildItem $OutDir -Filter "*.txt" -File | ForEach-Object { Remove-Item $_.FullName -Force }
 Write-Output ("Build OK: " + (Join-Path $OutDir "MouseCycle.exe"))

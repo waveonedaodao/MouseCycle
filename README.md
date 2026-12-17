@@ -5,7 +5,7 @@
 **用 Ctrl + 鼠标手势，在多台显示器之间快速切换光标与活动窗口。**
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)
-![Version](https://img.shields.io/badge/Version-v1.0.0-blue)
+![Version](https://img.shields.io/badge/Version-v1.0.1-blue)
 
 **简体中文** | [English](#english)
 
@@ -39,6 +39,7 @@ MouseCycle 是常驻 Windows 系统托盘的鼠标工具，用于在多台显示
 - **程序白名单**：前台程序命中白名单时手势不生效，鼠标操作原样透传。
 - **开机自启动**：托盘菜单一键开启或关闭，支持普通权限与免 UAC 管理员两种方式。
 - **按需管理员**：默认以普通权限运行，需要移动管理员窗口时再提权，平时不弹 UAC。
+- **中英双语界面**：界面语言自动跟随系统（中文系统显示中文，其他显示英文），可在配置中用 `lang` 强制指定。
 
 ## 系统要求
 
@@ -128,6 +129,7 @@ MouseCycle 是常驻 Windows 系统托盘的鼠标工具，用于在多台显示
 | --- | --- | --- |
 | `order` | `[]` | 屏幕切换顺序（屏幕下标），建议在设置窗口调整 |
 | `cursor_follow_on_move` | `true` | 移窗时鼠标跟随到窗口中心 |
+| `lang` | `"auto"` | 界面语言：`auto` 跟随系统，`zh` 中文，`en` 英文 |
 | `swipe_distance` | `100` | 滑动触发距离（30–600 像素） |
 | `swipe_axis` | `"horizontal"` | 滑动方向：`horizontal` 左右，`vertical` 上下 |
 | `jump_enabled` | `true` | 启用光标跳屏 |
@@ -208,6 +210,7 @@ MouseCycle is a tray utility for switching the cursor and windows quickly across
 - **Program whitelist**: gestures are ignored while a whitelisted program is in the foreground.
 - **Start with Windows**: toggle from the tray menu, with standard or UAC-free administrator startup.
 - **On-demand elevation**: runs as a standard user by default; elevate only when moving administrator windows.
+- **Bilingual UI (Chinese / English)**: follows the system language automatically (Chinese systems show Chinese, others English); force it with the `lang` config key.
 
 ## System Requirements
 
@@ -297,6 +300,7 @@ Keys:
 | --- | --- | --- |
 | `order` | `[]` | Monitor cycle order (monitor indices); prefer adjusting in Settings |
 | `cursor_follow_on_move` | `true` | Move the cursor to the window center after a window move |
+| `lang` | `"auto"` | UI language: `auto` follows the system, `zh` Chinese, `en` English |
 | `swipe_distance` | `100` | Swipe trigger distance (30–600 px) |
 | `swipe_axis` | `"horizontal"` | Swipe axis: `horizontal` or `vertical` |
 | `jump_enabled` | `true` | Enable cursor jump |
