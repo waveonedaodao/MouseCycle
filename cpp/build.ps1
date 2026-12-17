@@ -39,6 +39,11 @@ if ($LASTEXITCODE -ne 0) { throw "Resource embedding failed" }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Copy-Item $exe (Join-Path $OutDir "MouseCycle.exe") -Force
-Copy-Item $ico (Join-Path $OutDir "mouse.ico") -Force
-Get-ChildItem $root -Filter "*.txt" | Copy-Item -Destination $OutDir -Force
+# Icon is embedded in the exe resources; remove any stale external copy from the delivery folder.
+$oldIco = Join-Path $OutDir "mouse.ico"
+if (Test-Path $oldIco) { Remove-Item $oldIco -Force }
+# Ship the bilingual usage guide (README.md) with the exe; drop the retired whitelist guide.
+$readme = Join-Path $root "README.md"
+if (Test-Path $readme) { Copy-Item $readme (Join-Path $OutDir "README.md") -Force }
+Get-ChildItem $OutDir -Filter "*.txt" -File | Remove-Item -Force
 Write-Output ("Build OK: " + (Join-Path $OutDir "MouseCycle.exe"))
