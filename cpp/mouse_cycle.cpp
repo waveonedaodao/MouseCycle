@@ -996,10 +996,12 @@ static void jump_to_next_monitor() {
     }
     POINT pt{};
     GetCursorPos(&pt);
+    // 与移窗保持一致：用系统 API 判定光标所在屏，避免手写矩形命中在负坐标副屏 /
+    // DPI 缩放 / 屏幕边界处判错当前屏（这正是"移窗顺序对、跳屏顺序错"的差异来源）。
+    HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     int cur_idx = -1;
     for (int i = 0; i < (int)monitors.size(); ++i) {
-        const auto& m = monitors[(size_t)i];
-        if (m.left <= pt.x && pt.x < m.right && m.top <= pt.y && pt.y < m.bottom) {
+        if (monitors[(size_t)i].hm == hmon) {
             cur_idx = i;
             break;
         }
@@ -1012,6 +1014,7 @@ static void jump_to_next_monitor() {
     BOOL ok = SetCursorPos(x, y);
     log_msg(L"jump screen " + std::to_wstring(monitors[(size_t)cur_idx].display_num) + L" -> " +
             std::to_wstring(m.display_num) + L" (total=" + std::to_wstring(monitors.size()) +
+            L") cursor=(" + std::to_wstring(pt.x) + L"," + std::to_wstring(pt.y) +
             L") pos=(" + std::to_wstring(x) + L"," + std::to_wstring(y) +
             L") ok=" + (ok ? L"True" : L"False"));
 }
@@ -1848,6 +1851,18 @@ static LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 }
 
 static void show_settings_dialog(HINSTANCE hmod) {
+    // 单实例：已打开则把原窗口激活到前台，不再新建一个（避免重复双击叠出多个设置窗口）
+    if (g_settings_hwnd && IsWindow(g_settings_hwnd)) {
+        ShowWindow(g_settings_hwnd, SW_RESTORE);
+        SetWindowPos(g_settings_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(g_settings_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE);
+        SetForegroundWindow(g_settings_hwnd);
+        BringWindowToTop(g_settings_hwnd);
+        log_msg(L"settings already open: activated existing window");
+        return;
+    }
     capture_foreground_exe();
     if (!g_settings_hicon) {
         auto r = load_mouse_icon(32);
@@ -1992,6 +2007,12 @@ static void show_settings_dialog(HINSTANCE hmod) {
     settings_refresh_whitelist_list(hwnd, 0);
 
     ShowWindow(hwnd, SW_SHOW);
+    // 让设置窗口浮到最上并获得焦点：先临时置顶再取消，绕过 Windows 前台锁定限制，
+    // 否则从托盘回调打开的窗口会落在其他已打开窗口后面。
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd);
     UpdateWindow(hwnd);
     log_msg(L"settings window opened");
 
