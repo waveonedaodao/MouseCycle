@@ -93,7 +93,7 @@ ffi = struct.pack('<13I',
                   0x3F, 0, 0x40004, 1, 0, 0, 0)
 
 strings = b''.join([
-    s_node('FileDescription', 'MouseCycle 三屏鼠标切换常驻工具'),
+    s_node('FileDescription', 'mousecycle多屏鼠标切换'),
     s_node('FileVersion', '3.5.2.0'),
     s_node('OriginalFilename', 'MouseCycle.exe'),
     s_node('ProductName', 'MouseCycle'),

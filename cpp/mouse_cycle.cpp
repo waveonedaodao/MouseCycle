@@ -95,6 +95,8 @@ static const DWORD CFG_READ_LIMIT = 4 * 1024 * 1024;
 struct MonitorInfo {
     HMONITOR hm;
     int left, top, right, bottom;
+    int display_num;   // 屏幕编号：EnumDisplayMonitors 枚举顺序（1 起），与 Windows 显示设置里的编号一致
+    bool primary;
 };
 
 struct AppError {
@@ -799,12 +801,18 @@ static bool save_config() {
 // ---------- 显示器 ----------
 static BOOL CALLBACK enum_mon_proc(HMONITOR hm, HDC, LPRECT rc, LPARAM lp) {
     auto* v = reinterpret_cast<std::vector<MonitorInfo>*>(lp);
-    MonitorInfo m;
+    MonitorInfo m{};
     m.hm = hm;
     m.left = rc->left;
     m.top = rc->top;
     m.right = rc->right;
     m.bottom = rc->bottom;
+    // 必须在按坐标排序前记录枚举序号：Windows 显示设置中的屏幕编号就是这层枚举顺序。
+    // 不能解析 szDevice 的 \\.\DISPLAYn 当作编号（可能跳号，如三屏为 DISPLAY1/2/4，且顺序可能与设置不一致）。
+    m.display_num = (int)v->size() + 1;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    m.primary = GetMonitorInfoW(hm, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY);
     v->push_back(m);
     return TRUE;
 }
@@ -819,25 +827,11 @@ static std::vector<MonitorInfo> get_monitors() {
     return v;
 }
 
-// 返回是否取到 Windows 显示编号（\\.\DISPLAYn）
-static bool screen_number(HMONITOR hm, int& num, bool& primary) {
-    num = 0;
-    primary = false;
+static std::wstring monitor_device_name(HMONITOR hm) {
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
-    if (GetMonitorInfoW(hm, reinterpret_cast<MONITORINFO*>(&info))) {
-        primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
-        const wchar_t* p = wcsstr(info.szDevice, L"DISPLAY");
-        if (p) {
-            p += 7;
-            int v = _wtoi(p);
-            if (v > 0) {
-                num = v;
-                return true;
-            }
-        }
-    }
-    return false;
+    if (GetMonitorInfoW(hm, reinterpret_cast<MONITORINFO*>(&info))) return info.szDevice;
+    return L"";
 }
 
 static int next_index(int cur_idx, int count) {
@@ -974,8 +968,8 @@ static void jump_to_next_monitor() {
     int x = m.left + (m.right - m.left) / 2;
     int y = m.top + (m.bottom - m.top) / 2;
     BOOL ok = SetCursorPos(x, y);
-    log_msg(L"jump screen " + std::to_wstring(cur_idx + 1) + L" -> " +
-            std::to_wstring(next_idx + 1) + L" (total=" + std::to_wstring(monitors.size()) +
+    log_msg(L"jump screen " + std::to_wstring(monitors[(size_t)cur_idx].display_num) + L" -> " +
+            std::to_wstring(m.display_num) + L" (total=" + std::to_wstring(monitors.size()) +
             L") pos=(" + std::to_wstring(x) + L"," + std::to_wstring(y) +
             L") ok=" + (ok ? L"True" : L"False"));
 }
@@ -1029,8 +1023,8 @@ static void move_active_window_to_next_monitor() {
             log_msg(L"cursor followed to (" + std::to_wstring(cx) + L"," + std::to_wstring(cy) + L")");
         }
     }
-    log_msg(L"window screen " + std::to_wstring(cur_idx + 1) + L" -> " +
-            std::to_wstring(next_idx + 1) + L" (total=" + std::to_wstring(monitors.size()) +
+    log_msg(L"window screen " + std::to_wstring(monitors[(size_t)cur_idx].display_num) + L" -> " +
+            std::to_wstring(m.display_num) + L" (total=" + std::to_wstring(monitors.size()) +
             L") pos=(" + std::to_wstring(x) + L"," + std::to_wstring(y) +
             L") size=(" + std::to_wstring(width) + L"," + std::to_wstring(height) +
             L") ok=" + (ok ? L"True" : L"False"));
@@ -1608,23 +1602,17 @@ static std::pair<HICON, bool> load_mouse_icon(int size) {
 // ---------- 设置窗口 ----------
 static std::wstring monitor_label(int pos_idx) {
     const auto& m = g_settings_monitors[(size_t)pos_idx];
-    int num = 0;
-    bool primary = false;
-    bool has = screen_number(m.hm, num, primary);
-    std::wstring label = L"屏幕" + std::to_wstring(has ? num : (pos_idx + 1));
+    std::wstring label = L"屏幕" + std::to_wstring(m.display_num);
     label += L" · " + std::to_wstring(m.right - m.left) + L"x" + std::to_wstring(m.bottom - m.top);
-    if (primary) label += L" · 主屏";
+    if (m.primary) label += L" · 主屏";
     return label;
 }
 
 static void settings_update_order_text(HWND hwnd) {
     std::vector<std::wstring> parts;
     for (int pos_idx : g_settings_order) {
-        int num = 0;
-        bool primary = false;
-        bool has = screen_number(g_settings_monitors[(size_t)pos_idx].hm, num, primary);
-        int shown = has ? num : (pos_idx + 1);
-        parts.push_back(L"屏幕" + std::to_wstring(shown));
+        parts.push_back(L"屏幕" +
+                        std::to_wstring(g_settings_monitors[(size_t)pos_idx].display_num));
     }
     if (!parts.empty()) parts.push_back(parts[0]);
     std::wstring text = L"当前顺序：";
@@ -1804,6 +1792,20 @@ static void show_settings_dialog(HINSTANCE hmod) {
     }
     std::vector<MonitorInfo> monitors = get_monitors();
     g_settings_monitors = monitors;
+    {
+        std::wstring ml = L"monitors:";
+        for (size_t i = 0; i < monitors.size(); ++i) {
+            const auto& mm = monitors[i];
+            ml += L" [#" + std::to_wstring(mm.display_num) +
+                  L" pos=" + std::to_wstring(i) +
+                  L" " + std::to_wstring(mm.right - mm.left) + L"x" +
+                  std::to_wstring(mm.bottom - mm.top) +
+                  L" at(" + std::to_wstring(mm.left) + L"," + std::to_wstring(mm.top) + L")" +
+                  (mm.primary ? L" primary" : L"") +
+                  L" " + monitor_device_name(mm.hm) + L"]";
+        }
+        log_msg(ml);
+    }
     std::vector<int> base;
     if (g_has_order) base = g_order;
     g_settings_order = normalize_order(base, (int)monitors.size());
