@@ -3,10 +3,11 @@
 // 纯 Win32 API，无第三方依赖。静态编译后为单个 exe，不产生 _MEI 临时目录。
 //
 // 功能：
-// - Ctrl+右键松开：光标跳到下一块屏幕中央（按屏幕顺序循环）
+// - Ctrl+右键松开（短按）：光标跳到下一块屏幕中央（按屏幕顺序循环）
+// - Ctrl+右键按住并水平滑动再松开：活动窗口按滑动方向切到上/下一块屏幕（左=上一个，右=下一个）
 // - Ctrl+左键+右键同时按下：当前前台窗口移到下一块屏幕中央
 // - 托盘图标右键菜单：开机自启动 / 设置… / 退出；双击打开设置
-// - 设置窗口：光标跟随、屏幕切换顺序、程序白名单、运行权限（管理员/普通用户）
+// - 设置窗口：光标跟随、水平滑动距离、屏幕切换顺序、程序白名单、运行权限（管理员/普通用户）
 // - 普通权限启动不弹 UAC；按需提权到管理员（免重复 UAC 任务计划）或恢复普通权限
 
 #ifndef UNICODE
@@ -69,6 +70,15 @@ static const wchar_t* SETTINGS_CLASS_NAME = L"MouseCycleSettingsWindow";
 static const UINT TRAY_MSG = WM_APP + 1;
 static const UINT ACTION_JUMP_MSG = WM_APP + 2;
 static const UINT ACTION_MOVE_MSG = WM_APP + 3;
+static const UINT ACTION_SWIPE_PREV_MSG = WM_APP + 4;  // 滑动手势：上一个屏幕
+static const UINT ACTION_SWIPE_NEXT_MSG = WM_APP + 5;  // 滑动手势：下一个屏幕
+
+// 滑动手势：触发距离（像素）与倾斜系数。dy <= dx * SWIPE_SLOPE 视为水平滑动。
+// SWIPE_SLOPE = 0.5 对应夹角 arctan(0.5) ≈ 26.565°。
+static const int SWIPE_DEFAULT_DISTANCE = 100;
+static const int SWIPE_MIN_DISTANCE = 30;
+static const int SWIPE_MAX_DISTANCE = 600;
+static const double SWIPE_SLOPE = 0.5;
 
 static const UINT_PTR IDC_FOLLOW = 1001;
 static const UINT_PTR IDC_LIST = 1002;
@@ -87,6 +97,8 @@ static const UINT_PTR IDC_WL_BROWSE = 1014;
 static const UINT_PTR IDC_ADMIN_STATUS = 1015;
 static const UINT_PTR IDC_ELEVATE = 1016;
 static const UINT_PTR IDC_AUTOSTART_STATUS = 1018;
+static const UINT_PTR IDC_SWIPE_DIST = 1019;   // 滑动距离输入框
+static const UINT_PTR IDC_SWIPE_TEXT = 1020;   // 滑动距离说明文字（随配置更新）
 
 static const DWORD LOG_MAX_BYTES = 512 * 1024;
 static const DWORD CFG_READ_LIMIT = 4 * 1024 * 1024;
@@ -112,6 +124,7 @@ static bool g_has_order = false;
 static std::vector<int> g_order;
 static bool g_log_enabled = false;
 static bool g_cursor_follow = true;
+static int g_swipe_distance = SWIPE_DEFAULT_DISTANCE;
 static bool g_whitelist_enabled = false;
 static std::vector<std::wstring> g_whitelist;
 
@@ -148,6 +161,9 @@ static bool g_left_down = false;
 static bool g_right_down = false;
 static bool g_left_swallow = false;
 static bool g_combo_triggered = false;
+// 滑动手势：右键按下时记录起点，松开时按总位移判断短按跳屏 / 水平滑动切换
+static POINT g_swipe_start{0, 0};
+static bool g_swipe_tracking = false;
 
 // 异步日志
 static CRITICAL_SECTION g_log_cs;
@@ -650,6 +666,7 @@ static void reset_config_defaults() {
     g_order.clear();
     g_log_enabled = false;
     g_cursor_follow = true;
+    g_swipe_distance = SWIPE_DEFAULT_DISTANCE;
     g_whitelist_enabled = false;
     g_whitelist.clear();
 }
@@ -676,6 +693,14 @@ static void apply_config_json(const JVal& root) {
     }
     if (const JVal* cf = root.get(L"cursor_follow_on_move"))
         g_cursor_follow = truthy(cf);
+    if (const JVal* sd = root.get(L"swipe_distance")) {
+        if (sd->type == JVal::NUM) {
+            int v = (int)sd->n;
+            if (v < SWIPE_MIN_DISTANCE) v = SWIPE_MIN_DISTANCE;
+            if (v > SWIPE_MAX_DISTANCE) v = SWIPE_MAX_DISTANCE;
+            g_swipe_distance = v;
+        }
+    }
     if (const JVal* we = root.get(L"whitelist_enabled"))
         g_whitelist_enabled = truthy(we);
     if (const JVal* wl = root.get(L"whitelist")) {
@@ -762,6 +787,7 @@ static bool save_config() {
     }
     s += L",\n";
     s += std::wstring(L"  \"cursor_follow_on_move\": ") + (g_cursor_follow ? L"true" : L"false") + L",\n";
+    s += std::wstring(L"  \"swipe_distance\": ") + std::to_wstring(g_swipe_distance) + L",\n";
     s += std::wstring(L"  \"log\": ") + (g_log_enabled ? L"true" : L"false") + L",\n";
     s += std::wstring(L"  \"whitelist_enabled\": ") + (g_whitelist_enabled ? L"true" : L"false") + L",\n";
     s += L"  \"whitelist\": ";
@@ -793,6 +819,7 @@ static bool save_config() {
     }
     log_msg(L"config saved: order_count=" + std::to_wstring(g_order.size()) +
             L" follow=" + (g_cursor_follow ? L"True" : L"False") +
+            L" swipe_distance=" + std::to_wstring(g_swipe_distance) +
             L" wl_enabled=" + (g_whitelist_enabled ? L"True" : L"False") +
             L" wl_count=" + std::to_wstring(g_whitelist.size()));
     return true;
@@ -846,6 +873,21 @@ static int next_index(int cur_idx, int count) {
     }
     if (pos < 0) return order[0];
     return order[(pos + 1) % count];
+}
+
+// 切换顺序里的上一个屏幕（左滑方向），到头循环到末尾。
+static int prev_index(int cur_idx, int count) {
+    std::vector<int> order = normalize_order(g_has_order ? g_order : std::vector<int>(), count);
+    if (order.empty()) return 0;
+    int pos = -1;
+    for (int i = 0; i < (int)order.size(); ++i) {
+        if (order[i] == cur_idx) {
+            pos = i;
+            break;
+        }
+    }
+    if (pos < 0) return order[count - 1];
+    return order[(pos - 1 + count) % count];
 }
 
 // ---------- 白名单 / 前台进程缓存 ----------
@@ -974,7 +1016,8 @@ static void jump_to_next_monitor() {
             L") ok=" + (ok ? L"True" : L"False"));
 }
 
-static void move_active_window_to_next_monitor() {
+// dir: +1 = 切换顺序里的下一个（右滑 / Ctrl+左右键），-1 = 上一个（左滑）
+static void move_active_window_to_monitor(int dir) {
     std::vector<MonitorInfo> monitors = get_monitors();
     if (monitors.empty()) {
         log_msg(L"no monitor found (window move)");
@@ -994,7 +1037,9 @@ static void move_active_window_to_next_monitor() {
         }
     }
     if (cur_idx < 0) cur_idx = 0;
-    int next_idx = next_index(cur_idx, (int)monitors.size());
+    int next_idx = (dir >= 0)
+        ? next_index(cur_idx, (int)monitors.size())
+        : prev_index(cur_idx, (int)monitors.size());
     const auto& m = monitors[(size_t)next_idx];
     int screen_w = m.right - m.left;
     int screen_h = m.bottom - m.top;
@@ -1024,10 +1069,15 @@ static void move_active_window_to_next_monitor() {
         }
     }
     log_msg(L"window screen " + std::to_wstring(monitors[(size_t)cur_idx].display_num) + L" -> " +
-            std::to_wstring(m.display_num) + L" (total=" + std::to_wstring(monitors.size()) +
+            std::to_wstring(m.display_num) + L" (dir=" + std::to_wstring(dir) +
+            L" total=" + std::to_wstring(monitors.size()) +
             L") pos=(" + std::to_wstring(x) + L"," + std::to_wstring(y) +
             L") size=(" + std::to_wstring(width) + L"," + std::to_wstring(height) +
             L") ok=" + (ok ? L"True" : L"False"));
+}
+
+static void move_active_window_to_next_monitor() {
+    move_active_window_to_monitor(1);
 }
 
 // ---------- 进程/命令工具 ----------
@@ -1724,6 +1774,20 @@ static void settings_handle_command(HWND hwnd, UINT cid, LRESULT* result) {
             if (chk)
                 g_cursor_follow =
                     (SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            HWND distEdit = GetDlgItem(hwnd, (int)IDC_SWIPE_DIST);
+            if (distEdit) {
+                wchar_t txt[16]{};
+                GetWindowTextW(distEdit, txt, 16);
+                int v = _wtoi(txt);
+                bool digits = txt[0] != L'\0';
+                for (const wchar_t* p = txt; *p; ++p)
+                    if (!iswdigit(*p)) { digits = false; break; }
+                if (digits) {
+                    if (v < SWIPE_MIN_DISTANCE) v = SWIPE_MIN_DISTANCE;
+                    if (v > SWIPE_MAX_DISTANCE) v = SWIPE_MAX_DISTANCE;
+                    g_swipe_distance = v;
+                }
+            }
             HWND wlchk = GetDlgItem(hwnd, (int)IDC_WL_ENABLE);
             if (wlchk)
                 g_whitelist_enabled =
@@ -1762,7 +1826,7 @@ static void settings_handle_command(HWND hwnd, UINT cid, LRESULT* result) {
 static void settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* result) {
     if (msg == WM_COMMAND) {
         UINT cid = LOWORD(wParam);
-        if (cid >= IDC_FOLLOW && cid <= IDC_AUTOSTART_STATUS) {
+        if (cid >= IDC_FOLLOW && cid <= IDC_SWIPE_TEXT) {
             settings_handle_command(hwnd, cid, result);
             return;
         }
@@ -1811,6 +1875,7 @@ static void show_settings_dialog(HINSTANCE hmod) {
     g_settings_order = normalize_order(base, (int)monitors.size());
     g_settings_whitelist = g_whitelist;
     log_msg(L"settings open: follow=" + std::wstring(g_cursor_follow ? L"True" : L"False") +
+            L" swipe_distance=" + std::to_wstring(g_swipe_distance) +
             L" wl_enabled=" + (g_whitelist_enabled ? L"True" : L"False") +
             L" wl_count=" + std::to_wstring(g_whitelist.size()) +
             L" monitors=" + std::to_wstring(monitors.size()));
@@ -1838,7 +1903,7 @@ static void show_settings_dialog(HINSTANCE hmod) {
     }
 
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_BORDER;
-    int client_w = 470, client_h = 700;
+    int client_w = 470, client_h = 740;
     RECT rc{0, 0, client_w, client_h};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int w = rc.right - rc.left;
@@ -1868,30 +1933,34 @@ static void show_settings_dialog(HINSTANCE hmod) {
         return c;
     };
 
-    mk(L"Static", L"移窗行为", 20, 16, 430, 20, SS_LEFT, 0);
+    mk(L"Static", L"移窗行为 / 滑动切换", 20, 16, 430, 20, SS_LEFT, 0);
     mk(L"Button", L"光标随窗口一起移动到新屏幕", 24, 42, 420, 24,
        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_FOLLOW);
-    mk(L"Static", L"屏幕切换顺序（选中后用箭头调整）", 20, 82, 430, 20, SS_LEFT, 0);
-    mk(L"ListBox", L"", 24, 108, 290, 150, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
+    mk(L"Static", L"水平滑动：按住 Ctrl+右键左右滑动再松开，移窗并切换（左=上一个，右=下一个；短按仍跳屏）",
+       24, 68, 430, 30, SS_LEFT, IDC_SWIPE_TEXT);
+    mk(L"Static", L"滑动距离（像素，30-600）：", 24, 98, 230, 20, SS_LEFT, 0);
+    mk(L"Edit", L"", 258, 95, 90, 22, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_SWIPE_DIST);
+    mk(L"Static", L"屏幕切换顺序（选中后用箭头调整）", 20, 128, 430, 20, SS_LEFT, 0);
+    mk(L"ListBox", L"", 24, 154, 290, 150, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
        IDC_LIST);
-    mk(L"Button", L"上移", 326, 112, 110, 30, BS_PUSHBUTTON | WS_TABSTOP, IDC_UP);
-    mk(L"Button", L"下移", 326, 150, 110, 30, BS_PUSHBUTTON | WS_TABSTOP, IDC_DOWN);
-    mk(L"Static", L"", 24, 264, 430, 22, SS_LEFT, IDC_ORDER_TEXT);
+    mk(L"Button", L"上移", 326, 158, 110, 30, BS_PUSHBUTTON | WS_TABSTOP, IDC_UP);
+    mk(L"Button", L"下移", 326, 196, 110, 30, BS_PUSHBUTTON | WS_TABSTOP, IDC_DOWN);
+    mk(L"Static", L"", 24, 310, 430, 22, SS_LEFT, IDC_ORDER_TEXT);
 
-    mk(L"Static", L"程序白名单（名单内程序获得焦点时，跳屏/移窗均不生效）", 20, 300, 440, 20,
+    mk(L"Static", L"程序白名单（名单内程序获得焦点时，跳屏/移窗均不生效）", 20, 346, 440, 20,
        SS_LEFT, 0);
-    mk(L"Button", L"启用白名单", 24, 326, 420, 24, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_WL_ENABLE);
-    mk(L"Edit", L"", 24, 358, 290, 24, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_WL_EDIT);
-    mk(L"Button", L"手动添加", 326, 358, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_ADD);
-    mk(L"Button", L"浏览 exe…", 326, 388, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_BROWSE);
-    mk(L"Button", L"添加当前程序", 326, 418, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_PICK);
-    mk(L"ListBox", L"", 24, 388, 290, 110, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
+    mk(L"Button", L"启用白名单", 24, 372, 420, 24, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_WL_ENABLE);
+    mk(L"Edit", L"", 24, 404, 290, 24, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_WL_EDIT);
+    mk(L"Button", L"手动添加", 326, 404, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_ADD);
+    mk(L"Button", L"浏览 exe…", 326, 434, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_BROWSE);
+    mk(L"Button", L"添加当前程序", 326, 464, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_PICK);
+    mk(L"ListBox", L"", 24, 434, 290, 110, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
        IDC_WL_LIST);
-    mk(L"Button", L"移除", 326, 448, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_REMOVE);
+    mk(L"Button", L"移除", 326, 494, 110, 24, BS_PUSHBUTTON | WS_TABSTOP, IDC_WL_REMOVE);
     mk(L"Static",
        L"可输入进程名（notepad.exe）或完整路径，也可用“浏览 exe…”选择，均不区分大小写。",
-       24, 506, 440, 20, SS_LEFT, 0);
-    mk(L"Static", L"添加当前程序：打开设置前正在使用的程序。", 24, 526, 440, 20, SS_LEFT, 0);
+       24, 552, 440, 20, SS_LEFT, 0);
+    mk(L"Static", L"添加当前程序：打开设置前正在使用的程序。", 24, 572, 440, 20, SS_LEFT, 0);
 
     int mode = autostart_mode();
     const wchar_t* mode_text = L"未开启";
@@ -1899,17 +1968,22 @@ static void show_settings_dialog(HINSTANCE hmod) {
     else if (mode == 2) mode_text = L"注册表（普通权限）";
     mk(L"Static",
        (std::wstring(L"运行权限：") + (is_admin() ? L"管理员" : L"普通用户")).c_str(),
-       24, 558, 300, 20, SS_LEFT, IDC_ADMIN_STATUS);
+       24, 604, 300, 20, SS_LEFT, IDC_ADMIN_STATUS);
     mk(L"Static", (std::wstring(L"自启动方式：") + mode_text).c_str(),
-       24, 580, 440, 20, SS_LEFT, IDC_AUTOSTART_STATUS);
+       24, 626, 440, 20, SS_LEFT, IDC_AUTOSTART_STATUS);
     const wchar_t* elevate_text = is_admin() ? L"恢复普通权限" : L"以管理员运行（免重复 UAC）";
-    mk(L"Button", elevate_text, 24, 606, 420, 26, BS_PUSHBUTTON | WS_TABSTOP, IDC_ELEVATE);
-    mk(L"Button", L"保存", 250, 648, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
-    mk(L"Button", L"取消", 360, 648, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_CANCEL);
+    mk(L"Button", elevate_text, 24, 652, 420, 26, BS_PUSHBUTTON | WS_TABSTOP, IDC_ELEVATE);
+    mk(L"Button", L"保存", 250, 692, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
+    mk(L"Button", L"取消", 360, 692, 100, 32, BS_PUSHBUTTON | WS_TABSTOP, IDC_CANCEL);
 
     HWND chk = GetDlgItem(hwnd, (int)IDC_FOLLOW);
     if (chk)
         SendMessageW(chk, BM_SETCHECK, g_cursor_follow ? BST_CHECKED : BST_UNCHECKED, 0);
+    HWND distEdit = GetDlgItem(hwnd, (int)IDC_SWIPE_DIST);
+    if (distEdit) {
+        SetWindowTextW(distEdit, std::to_wstring(g_swipe_distance).c_str());
+        SendMessageW(distEdit, EM_LIMITTEXT, 3, 0);  // 最多 3 位数字
+    }
     HWND wlchk = GetDlgItem(hwnd, (int)IDC_WL_ENABLE);
     if (wlchk)
         SendMessageW(wlchk, BM_SETCHECK, g_whitelist_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -2018,6 +2092,18 @@ static void tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRE
             log_msg(L"window move (main thread) failed");
         }
         return;
+    } else if (msg == ACTION_SWIPE_PREV_MSG || msg == ACTION_SWIPE_NEXT_MSG) {
+        refresh_foreground_process();
+        if (foreground_blocked()) {
+            log_msg(L"swipe move skipped: foreground whitelisted");
+            return;
+        }
+        try {
+            move_active_window_to_monitor(msg == ACTION_SWIPE_NEXT_MSG ? 1 : -1);
+        } catch (...) {
+            log_msg(L"swipe move (main thread) failed");
+        }
+        return;
     }
     *result = DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -2062,7 +2148,7 @@ static bool create_tray_icon(HINSTANCE hmod, DWORD& err_out) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = TRAY_MSG;
     nid.hIcon = hicon;
-    const wchar_t* tip = L"MouseCycle  Ctrl+右键松开跳屏 / Ctrl+左右键移窗 / 托盘设置";
+    const wchar_t* tip = L"MouseCycle  Ctrl+右键松开跳屏 / Ctrl+右键左右滑动切换 / Ctrl+左右键移窗 / 托盘设置";
     wcsncpy(nid.szTip, tip, 127);
     nid.szTip[127] = L'\0';
 
@@ -2099,6 +2185,7 @@ static void clear_gesture_state() {
     g_right_down = false;
     g_left_swallow = false;
     g_combo_triggered = false;
+    g_swipe_tracking = false;
 }
 
 static bool cursor_in_settings_window() {
@@ -2133,6 +2220,7 @@ static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lP
                 g_gesture_active = true;
                 if (g_right_down && !g_combo_triggered) {
                     g_combo_triggered = true;
+                    g_swipe_tracking = false;  // 组合键优先，取消滑动识别
                     g_left_down = true;
                     g_left_swallow = true;
                     post_action(ACTION_MOVE_MSG);
@@ -2145,8 +2233,13 @@ static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lP
             if (ctrl) {
                 g_gesture_active = true;
                 g_right_down = true;
+                // 记录按下起点，松开时用总位移判断短按跳屏 / 水平滑动切换
+                const MSLLHOOKSTRUCT* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+                if (ms) g_swipe_start = ms->pt; else GetCursorPos(&g_swipe_start);
+                g_swipe_tracking = true;
                 if (g_left_down && !g_combo_triggered) {
                     g_combo_triggered = true;
+                    g_swipe_tracking = false;  // 组合键优先，取消滑动识别
                     g_left_swallow = true;
                     post_action(ACTION_MOVE_MSG);
                 }
@@ -2163,7 +2256,35 @@ static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lP
         } else if (wParam == WM_RBUTTONUP) {
             if (g_right_down) {
                 g_right_down = false;
-                if (!g_combo_triggered) post_action(ACTION_JUMP_MSG);
+                if (!g_combo_triggered && g_swipe_tracking) {
+                    POINT end{};
+                    const MSLLHOOKSTRUCT* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+                    if (ms) end = ms->pt; else GetCursorPos(&end);
+                    long dx = end.x - g_swipe_start.x;
+                    long dy = end.y - g_swipe_start.y;
+                    long adx = dx < 0 ? -dx : dx;
+                    long ady = dy < 0 ? -dy : dy;
+                    if (adx >= g_swipe_distance) {
+                        // 水平位移达阈值：再看倾斜度，dy <= dx*0.5（约 26.6°）
+                        if ((double)ady <= (double)adx * SWIPE_SLOPE) {
+                            UINT action = dx < 0 ? ACTION_SWIPE_PREV_MSG : ACTION_SWIPE_NEXT_MSG;
+                            post_action(action);
+                            log_msg(std::wstring(L"swipe ") + (dx < 0 ? L"prev" : L"next") +
+                                    L" dx=" + std::to_wstring(dx) + L" dy=" + std::to_wstring(dy) +
+                                    L" dist=" + std::to_wstring(g_swipe_distance));
+                        } else {
+                            // 太斜（夹角 > 26.6°）：判为斜划，忽略不触发
+                            log_msg(L"swipe ignored (too steep) dx=" + std::to_wstring(dx) +
+                                    L" dy=" + std::to_wstring(dy));
+                        }
+                    } else {
+                        // 水平位移不足阈值：保留原短按跳屏
+                        post_action(ACTION_JUMP_MSG);
+                    }
+                } else if (!g_combo_triggered) {
+                    post_action(ACTION_JUMP_MSG);
+                }
+                g_swipe_tracking = false;
                 if (!g_left_down) clear_gesture_state();
                 return 1;
             }
@@ -2197,6 +2318,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
             L" takeover=" + (g_pending_takeover ? L"True" : L"False") +
             L" setup_task=" + (g_pending_setup_task ? L"True" : L"False") +
             L" cursor_follow=" + (g_cursor_follow ? L"True" : L"False") +
+            L" swipe_distance=" + std::to_wstring(g_swipe_distance) +
             L" order_count=" + std::to_wstring(g_order.size()) + L")");
 
     if (is_admin()) {
@@ -2224,7 +2346,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
         log_msg(L"tray icon failed: " + std::to_wstring(tray_err));
     }
 
-    say(L"已启动：Ctrl+右键松开 = 光标跳下一屏；Ctrl+左键+右键 = 活动窗口移到下一屏。");
+    say(L"已启动：Ctrl+右键松开=光标跳下一屏；Ctrl+右键左右滑动=活动窗口切到上/下一屏；Ctrl+左键+右键=移窗。");
     say(L"托盘图标右键菜单：开机自启动 / 设置 / 退出；双击图标打开设置。");
     if (g_log_enabled) say(L"日志文件: " + g_log_path);
     trim_working_set();
